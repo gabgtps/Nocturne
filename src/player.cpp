@@ -161,6 +161,55 @@ static void CloseEngine(bool switching = false) {
     primary = {};
 }
 
+static bool UploadSurface(IDCompositionSurface* surface, const void* bits, SIZE size) {
+    ComPtr<IDXGISurface> surf;
+    POINT o{};
+    if (FAILED(surface->BeginDraw(nullptr, IID_PPV_ARGS(&surf), &o))) return false;
+    ComPtr<ID3D11Texture2D> tex;
+    if (SUCCEEDED(surf.As(&tex))) {
+        ComPtr<ID3D11DeviceContext> ctx;
+        g_d3d->GetImmediateContext(&ctx);
+        D3D11_BOX box{UINT(o.x), UINT(o.y), 0, UINT(o.x + size.cx), UINT(o.y + size.cy), 1};
+        ctx->UpdateSubresource(tex.Get(), 0, &box, bits, size.cx * 4, 0);
+    }
+    return SUCCEEDED(surface->EndDraw()) && tex;
+}
+
+static D2D_MATRIX_3X2_F VideoTransform(const Output& out, float mw, float mh) {
+    float sx = mw / out.size.cx, sy = mh / out.size.cy;
+    switch (WallpaperFit()) {
+    case Fit::Fill: sx = sy = std::max(sx, sy); break;
+    case Fit::FitInside: sx = sy = std::min(sx, sy); break;
+    case Fit::Center:
+        sx = out.native.cx ? float(out.native.cx) / out.size.cx : 1;
+        sy = out.native.cy ? float(out.native.cy) / out.size.cy : 1;
+        break;
+    case Fit::Stretch: break;
+    }
+    float dx = (mw - out.size.cx * sx) / 2, dy = (mh - out.size.cy * sy) / 2;
+    return {sx, 0, 0, sy, dx, dy};
+}
+
+static void PlaceVideo(IDCompositionVisual* frame, IDCompositionVisual* video, const Output& out, float mw, float mh) {
+    auto transform = VideoTransform(out, mw, mh);
+    frame->SetClip(D2D_RECT_F{0, 0, mw, mh});
+    video->SetTransform(transform);
+    video->SetContent(out.content.Get());
+    if (transform._31 > 0.5f || transform._32 > 0.5f) {
+        if (!backdrop && SUCCEEDED(g_dcomp->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &backdrop))) {
+            DWORD black = 0xff000000;
+            if (!UploadSurface(backdrop.Get(), &black, {1, 1})) backdrop.Reset();
+        }
+        ComPtr<IDCompositionVisual> bars;
+        if (backdrop && SUCCEEDED(g_dcomp->CreateVisual(&bars))) {
+            bars->SetContent(backdrop.Get());
+            bars->SetTransform(D2D_MATRIX_3X2_F{mw, 0, 0, mh, 0, 0});
+            frame->AddVisual(bars.Get(), FALSE, nullptr);
+        }
+    }
+    frame->AddVisual(video, TRUE, nullptr);
+}
+
 // Swapchain yang sama dipasang di jendela menu, jadi preview hidup tidak butuh decode kedua.
 static void BuildPreview() {
     if (!g_dcomp) return;
@@ -176,31 +225,13 @@ static void BuildPreview() {
         return;
     auto& preview = OutputFor(PreviewPath());
     if (g_preload.empty() && preview.content && preview.size.cx) {
-        float s = std::max(float(g_pvSize.cx) / preview.size.cx, float(g_pvSize.cy) / preview.size.cy);
-        float dx = (g_pvSize.cx - preview.size.cx * s) / 2, dy = (g_pvSize.cy - preview.size.cy * s) / 2;
-        v->SetTransform(D2D_MATRIX_3X2_F{s, 0, 0, s, dx, dy});
-        // Clip berlaku di ruang koordinat visual sebelum transform.
-        v->SetClip(D2D_RECT_F{-dx / s, -dy / s, (g_pvSize.cx - dx) / s, (g_pvSize.cy - dy) / s});
-        v->SetContent(preview.content.Get());
+        PlaceVideo(root.Get(), v.Get(), preview, float(g_pvSize.cx), float(g_pvSize.cy));
+    } else {
+        root->AddVisual(v.Get(), TRUE, nullptr);
     }
     if (g_overlay) over->SetContent(g_overlay.Get());
-    root->AddVisual(v.Get(), TRUE, nullptr);
     root->AddVisual(over.Get(), TRUE, v.Get());
     g_pvTarget->SetRoot(root.Get());
-}
-
-static bool UploadSurface(IDCompositionSurface* surface, const void* bits, SIZE size) {
-    ComPtr<IDXGISurface> surf;
-    POINT o{};
-    if (FAILED(surface->BeginDraw(nullptr, IID_PPV_ARGS(&surf), &o))) return false;
-    ComPtr<ID3D11Texture2D> tex;
-    if (SUCCEEDED(surf.As(&tex))) {
-        ComPtr<ID3D11DeviceContext> ctx;
-        g_d3d->GetImmediateContext(&ctx);
-        D3D11_BOX box{UINT(o.x), UINT(o.y), 0, UINT(o.x + size.cx), UINT(o.y + size.cy), 1};
-        ctx->UpdateSubresource(tex.Get(), 0, &box, bits, size.cx * 4, 0);
-    }
-    return SUCCEEDED(surface->EndDraw()) && tex;
 }
 
 void PlayerSetOverlay(const void* bits, SIZE size) {
@@ -379,37 +410,11 @@ static void Compose() {
         if (!out.content || (&out == &primary && !g_preload.empty())) continue;
         auto& m = d.bounds;
         float mw = float(m.right - m.left), mh = float(m.bottom - m.top);
-        float sx = mw / out.size.cx, sy = mh / out.size.cy;
-        switch (WallpaperFit()) {
-        case Fit::Fill: sx = sy = std::max(sx, sy); break;
-        case Fit::FitInside: sx = sy = std::min(sx, sy); break;
-        case Fit::Center:
-            sx = out.native.cx ? float(out.native.cx) / out.size.cx : 1;
-            sy = out.native.cy ? float(out.native.cy) / out.size.cy : 1;
-            break;
-        case Fit::Stretch: break;
-        }
-        float dx = (mw - out.size.cx * sx) / 2, dy = (mh - out.size.cy * sy) / 2;
         ComPtr<IDCompositionVisual> frame, video;
         if (FAILED(g_dcomp->CreateVisual(&frame)) || FAILED(g_dcomp->CreateVisual(&video))) continue;
         frame->SetOffsetX(float(m.left - ox));
         frame->SetOffsetY(float(m.top - oy));
-        frame->SetClip(D2D_RECT_F{0, 0, mw, mh});
-        video->SetTransform(D2D_MATRIX_3X2_F{sx, 0, 0, sy, dx, dy});
-        video->SetContent(out.content.Get());
-        if (dx > 0.5f || dy > 0.5f) {
-            if (!backdrop && SUCCEEDED(g_dcomp->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &backdrop))) {
-                DWORD black = 0xff000000;
-                if (!UploadSurface(backdrop.Get(), &black, {1, 1})) backdrop.Reset();
-            }
-            ComPtr<IDCompositionVisual> bars;
-            if (backdrop && SUCCEEDED(g_dcomp->CreateVisual(&bars))) {
-                bars->SetContent(backdrop.Get());
-                bars->SetTransform(D2D_MATRIX_3X2_F{mw, 0, 0, mh, 0, 0});
-                frame->AddVisual(bars.Get(), FALSE, nullptr);
-            }
-        }
-        frame->AddVisual(video.Get(), TRUE, nullptr);
+        PlaceVideo(frame.Get(), video.Get(), out, mw, mh);
         g_root->AddVisual(frame.Get(), TRUE, nullptr);
     }
     BuildPreview();

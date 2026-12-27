@@ -363,9 +363,18 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
         if (hot || (id == ID_GEAR && g_sheet)) FillRound(g, r, rad, id == ID_CLOSE ? Gdiplus::Color(220, 200, 50, 70) : C(kText, 44));
         Text(g, id == ID_GEAR ? L"\xE713" : id == ID_MIN ? L"\xE921" : L"\xE8BB", rc, *g_fIcon, C(kText), Gdiplus::StringAlignmentCenter);
     } else if (id == ID_DISPLAY || id == ID_FIT || id == ID_FPS) {
-        FillRound(g, r, rad, C(kNight, hot ? 200 : 118));
-        Text(g, label, {rc.left + S(12), rc.top, rc.right - S(23), rc.bottom}, *g_fSmall, C(kText));
-        Text(g, L"\xE70D", {rc.right - S(24), rc.top, rc.right - S(6), rc.bottom}, *g_fIcon, C(kMuted), Gdiplus::StringAlignmentCenter);
+        FillRound(g, r, rad, hot ? C(kHaze) : C(kNight, 225));
+        Gdiplus::GraphicsPath outline;
+        RoundPath(outline, r, rad);
+        Gdiplus::Pen edge(C(kText, hot ? 100 : 54), 1.0f);
+        g.DrawPath(&edge, &outline);
+        const auto icon = id == ID_DISPLAY ? L"\xE7F4" : id == ID_FIT ? L"\xE740" : L"\xE916";
+        Text(g, icon, {rc.left + S(8), rc.top, rc.left + S(30), rc.bottom}, *g_fIcon, C(kLamp), Gdiplus::StringAlignmentCenter);
+        Text(g, label, {rc.left + S(34), rc.top, rc.right - S(23), rc.bottom}, *g_fBody, C(kText));
+        float x = r.GetRight() - S(15), a = float(S(4));
+        Gdiplus::Pen arrow(C(kText), 1.5f);
+        g.DrawLine(&arrow, x - a, cy - a / 2, x, cy + a / 2);
+        g.DrawLine(&arrow, x, cy + a / 2, x + a, cy - a / 2);
     } else if (toggle) {
         if (hot) FillRound(g, r, rad, C(kText, 22));
         float tw = float(S(38)), th = float(S(20)), k = float(S(12)), pad = (th - k) / 2;
@@ -624,9 +633,9 @@ static void Layout() {
     Place(ID_PAUSE, kW - kPad - 56, kStripY - 70, 56, 56);
     Place(ID_OPTIMIZE, kPad + 240, kStripY - 45, 108, 30);
     SetWindowPos(g_strip, nullptr, S(kPad - kRing), S(kStripY - kRing), StripWidth(), S(kTileH + 2 * kRing), SWP_NOZORDER | SWP_NOACTIVATE);
-    Place(ID_DISPLAY, kPad, 12, 118, 34);
-    Place(ID_FIT, kPad + 126, 12, 90, 34);
-    Place(ID_FPS, kPad + 224, 12, 116, 34);
+    Place(ID_DISPLAY, kPad, 12, 148, 36);
+    Place(ID_FIT, kPad + 156, 12, 116, 36);
+    Place(ID_FPS, kPad + 280, 12, 148, 36);
     Place(ID_GEAR, kW - 138, 12, 38, 34);
     Place(ID_MIN, kW - 96, 12, 38, 34);
     Place(ID_CLOSE, kW - 54, 12, 38, 34);

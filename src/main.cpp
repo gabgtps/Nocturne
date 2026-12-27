@@ -247,7 +247,7 @@ void DisplayMenu(int id, POINT point) {
         }
     } else if (id == ID_FIT) {
         title = L"Wallpaper fit";
-        for (auto mode : modes) names.emplace_back(mode);
+        names = {L"Fill (crop)", L"Fit (full video)", L"Stretch to screen", L"Center (actual size)"};
     } else {
         title = L"Frame limit";
         for (int fps : limits) names.push_back(fps ? std::to_wstring(fps) + L" FPS" : L"Original FPS");
@@ -272,7 +272,8 @@ void DisplayMenu(int id, POINT point) {
             OpenVideo();
         }
     }
-    PlayerSyncDisplays();
+    if (id == ID_FIT) PlayerLayout();
+    else PlayerSyncDisplays();
     SaveSettings();
     PanelRefresh();
 }
