@@ -15,6 +15,18 @@ static HWND g_main, g_wall;
 static UINT g_taskbarCreated, g_showMsg;
 static NOTIFYICONDATAW g_tray{sizeof g_tray};
 static std::wstring g_ini, g_video;
+static std::vector<Display> g_displays;
+static size_t g_screen; // 0 targets all displays, otherwise one-based.
+static Fit g_fit;
+static int g_fps;
+static constexpr const wchar_t* modes[]{L"Fill", L"Fit", L"Stretch", L"Center"};
+static constexpr int limits[]{0, 24, 30, 60};
+
+const std::vector<Display>& Displays() { return g_displays; }
+const std::wstring& PreviewPath() { return g_screen ? g_displays[g_screen - 1].path : g_video; }
+Fit WallpaperFit() { return g_fit; }
+int FrameLimit() { return g_fps; }
+
 static bool g_userPaused, g_locked, g_displayOff, g_picking;
 static bool g_batteryPause = true;
 static bool g_coveredPause = true;
@@ -72,11 +84,38 @@ static void LoadSettings() {
         }
     for (auto& t : g_titles)
         if (t.empty()) t = NewTitle();
+    UINT fit = GetPrivateProfileIntW(kName, L"fit", 0, g_ini.c_str());
+    if (fit < std::size(modes)) g_fit = Fit(fit);
+    int fps = GetPrivateProfileIntW(kName, L"fps", 0, g_ini.c_str());
+    for (int limit : limits) if (fps == limit) g_fps = limit;
     g_batteryPause = GetPrivateProfileIntW(kName, L"pauseOnBattery", 1, g_ini.c_str()) != 0;
     g_coveredPause = GetPrivateProfileIntW(kName, L"pauseWhenCovered", 1, g_ini.c_str()) != 0;
 }
 
+static void RefreshDisplays() {
+    auto screens = EnumerateDisplays();
+    if (screens.empty()) return;
+    auto selected = g_screen ? g_displays[g_screen - 1].key : L"";
+    g_screen = 0;
+    for (size_t i = 0; i < screens.size(); ++i) {
+        auto& d = screens[i];
+        if (d.key == selected) g_screen = i + 1;
+        std::wstring path(32768, 0);
+        path.resize(GetPrivateProfileStringW(L"Displays", d.key.c_str(), L"", path.data(), DWORD(path.size()), g_ini.c_str()));
+        auto found = std::find(g_library.begin(), g_library.end(), path);
+        d.path = found == g_library.end() ? g_video : *found;
+    }
+    g_displays = std::move(screens);
+    g_video = g_displays.front().path;
+    if (!g_screen && std::any_of(g_displays.begin(), g_displays.end(),
+        [](const Display& d) { return !SamePath(d.path, g_video); })) g_screen = 1;
+}
+
 static void SaveSettings() {
+    for (auto& d : g_displays)
+        WritePrivateProfileStringW(L"Displays", d.key.c_str(), d.path.c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(kName, L"fit", std::to_wstring(int(g_fit)).c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(kName, L"fps", std::to_wstring(g_fps).c_str(), g_ini.c_str());
     WritePrivateProfileStringW(kName, L"video", g_video.c_str(), g_ini.c_str());
     WritePrivateProfileStringW(kName, L"pauseOnBattery", g_batteryPause ? L"1" : L"0", g_ini.c_str());
     WritePrivateProfileStringW(kName, L"pauseWhenCovered", g_coveredPause ? L"1" : L"0", g_ini.c_str());
@@ -169,17 +208,73 @@ static void OpenVideo() {
 HWND GetMainWindow() { return g_main; }
 
 AppState GetAppState() {
-    return {g_video, g_library, g_status, !g_paused && !g_error && !g_video.empty(), g_userPaused, g_batteryPause,
-            g_coveredPause, StartupEnabled(), g_notice, g_progress};
+    return {PreviewPath(), g_library, g_status, !g_paused && !g_error && !g_video.empty(), g_userPaused, g_batteryPause,
+            g_coveredPause, StartupEnabled(), g_screen > 1 && g_notice != Notice::Working ? Notice::None : g_notice, g_progress};
 }
 
 static void Select(const std::wstring& path) {
-    g_video = path;
+    bool first = g_video.empty();
+    if (!g_screen || first)
+        WritePrivateProfileStringW(L"Displays", nullptr, nullptr, g_ini.c_str());
+    for (size_t i = 0; i < g_displays.size(); ++i)
+        if (!g_screen || first || g_screen == i + 1) g_displays[i].path = path;
     g_userPaused = false;
-    OpenVideo();
+    g_error = nullptr;
+    if (g_screen <= 1 || first) {
+        g_video = path;
+        OpenVideo();
+    }
+    PlayerSyncDisplays();
     UpdatePause();
     PanelRefresh();
     SaveSettings();
+}
+
+std::wstring DisplayLabel(int id) {
+    if (id == ID_DISPLAY) return g_screen ? g_displays[g_screen - 1].name : L"All displays";
+    if (id == ID_FIT) return modes[int(g_fit)];
+    return g_fps ? std::to_wstring(g_fps) + L" FPS" : L"Original FPS";
+}
+
+void DisplayMenu(int id, POINT point) {
+    std::vector<std::wstring> names, keys;
+    const wchar_t* title = L"Apply wallpaper to";
+    if (id == ID_DISPLAY) {
+        names.emplace_back(L"All displays");
+        for (auto& d : g_displays) {
+            names.push_back(d.name + (keys.empty() ? L" (primary)" : L""));
+            keys.push_back(d.key);
+        }
+    } else if (id == ID_FIT) {
+        title = L"Wallpaper fit";
+        for (auto mode : modes) names.emplace_back(mode);
+    } else {
+        title = L"Frame limit";
+        for (int fps : limits) names.push_back(fps ? std::to_wstring(fps) + L" FPS" : L"Original FPS");
+    }
+    std::vector<MenuItem> items;
+    for (size_t i = 0; i < names.size(); ++i) {
+        bool active = id == ID_DISPLAY ? g_screen == i : id == ID_FIT ? int(g_fit) == int(i) : g_fps == limits[i];
+        items.push_back({int(i + 1), active ? L"\xE73E" : L"", names[i].c_str()});
+    }
+    int pick = PopupAt(point, title, items) - 1;
+    if (pick < 0 || size_t(pick) >= names.size()) return;
+    if (id == ID_DISPLAY) {
+        if (pick && (size_t(pick) > g_displays.size() || keys[pick - 1] != g_displays[pick - 1].key)) return;
+        g_screen = pick;
+    } else if (id == ID_FIT) {
+        g_fit = Fit(pick);
+    } else if (g_fps != limits[pick]) {
+        bool recreate = !g_fps || !limits[pick];
+        g_fps = limits[pick];
+        if (recreate) {
+            PlayerClose();
+            OpenVideo();
+        }
+    }
+    PlayerSyncDisplays();
+    SaveSettings();
+    PanelRefresh();
 }
 
 static void CheckSize();
@@ -211,8 +306,17 @@ static void RemoveVideo(size_t i) {
     bool current = SamePath(g_library[i], g_video);
     g_library.erase(g_library.begin() + i);
     g_titles.erase(g_titles.begin() + i);
-    if (current) Select(g_library.empty() ? L"" : g_library[std::min(i, g_library.size() - 1)]);
-    else SaveSettings(), PanelRefresh();
+    for (auto& d : g_displays)
+        if (std::find(g_library.begin(), g_library.end(), d.path) == g_library.end())
+            d.path = g_library.empty() ? L"" : g_library[std::min(i, g_library.size() - 1)];
+    if (current) {
+        g_video = g_library.empty() ? L"" : g_library[std::min(i, g_library.size() - 1)];
+        OpenVideo();
+    }
+    PlayerSyncDisplays();
+    SaveSettings();
+    UpdatePause();
+    PanelRefresh();
 }
 
 void PreloadLocalVideo(const std::wstring& file) {
@@ -340,15 +444,15 @@ static void OnOptimize(WPARAM w) {
         g_notice = Notice::None;
         for (auto& p : g_library)
             if (SamePath(p, g_optSrc)) p = g_optDst;
+        for (auto& d : g_displays)
+            if (SamePath(d.path, g_optSrc)) d.path = g_optDst;
         if (SamePath(g_video, g_optSrc)) {
-            bool paused = g_userPaused;
-            Select(g_optDst);
-            g_userPaused = paused;
-            UpdatePause();
-        } else {
-            SaveSettings();
-            CheckSize();
+            g_video = g_optDst;
+            OpenVideo();
         }
+        PlayerSyncDisplays();
+        SaveSettings();
+        CheckSize();
     } else if (w == OPT_FAILED) {
         g_notice = Notice::Failed;
     } else {
@@ -380,6 +484,7 @@ static void EnsureWallpaper() {
         if (PlayerInit(g_main)) {
             PlayerAttach(g_wall);
             OpenVideo();
+            PlayerSyncDisplays();
         }
     }
 }
@@ -401,10 +506,19 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         UpdateTick(g_ini, g_tray);
         UpdatePause();
         return 0;
-    case WM_DISPLAYCHANGE:
-        EnsureWallpaper();
-        PlayerLayout();
+    case WM_APP_FRAME:
+        PlayerFrame();
         return 0;
+    case WM_DISPLAYCHANGE: {
+        auto before = g_video;
+        RefreshDisplays();
+        EnsureWallpaper();
+        if (!SamePath(before, g_video)) OpenVideo();
+        PlayerSyncDisplays();
+        UpdatePause();
+        PanelRefresh();
+        return 0;
+    }
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK) g_locked = true;
         if (w == WTS_SESSION_UNLOCK) g_locked = false;
@@ -479,10 +593,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     bool background = __argc > 1 && !wcscmp(__wargv[1], L"--background");
     if (__argc > 1 && !background) {
         wchar_t full[32768];
-        if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) g_video = full;
+        if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) {
+            g_video = full;
+            WritePrivateProfileStringW(L"Displays", nullptr, nullptr, g_ini.c_str());
+        }
     }
 
     if (!g_video.empty()) AddToLibrary(g_video);
+    RefreshDisplays();
     SaveSettings();
 
     WNDCLASSW wc{};
@@ -503,6 +621,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     HPOWERNOTIFY power = RegisterPowerSettingNotification(g_main, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     EnsureWallpaper();
     OpenVideo();
+    PlayerSyncDisplays();
     UpdatePause();
     SetCoalescableTimer(g_main, kTimer, 1000, nullptr, 250);
     if (!background) PanelShow();

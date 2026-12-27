@@ -362,6 +362,10 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     } else if (frame) {
         if (hot || (id == ID_GEAR && g_sheet)) FillRound(g, r, rad, id == ID_CLOSE ? Gdiplus::Color(220, 200, 50, 70) : C(kText, 44));
         Text(g, id == ID_GEAR ? L"\xE713" : id == ID_MIN ? L"\xE921" : L"\xE8BB", rc, *g_fIcon, C(kText), Gdiplus::StringAlignmentCenter);
+    } else if (id == ID_DISPLAY || id == ID_FIT || id == ID_FPS) {
+        FillRound(g, r, rad, C(kNight, hot ? 200 : 118));
+        Text(g, label, {rc.left + S(12), rc.top, rc.right - S(23), rc.bottom}, *g_fSmall, C(kText));
+        Text(g, L"\xE70D", {rc.right - S(24), rc.top, rc.right - S(6), rc.bottom}, *g_fIcon, C(kMuted), Gdiplus::StringAlignmentCenter);
     } else if (toggle) {
         if (hot) FillRound(g, r, rad, C(kText, 22));
         float tw = float(S(38)), th = float(S(20)), k = float(S(12)), pad = (th - k) / 2;
@@ -458,6 +462,7 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
         for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
         g.ResetTransform();
     }
+    for (int id : {ID_DISPLAY, ID_FIT, ID_FPS}) PaintButton(g, GetDlgItem(g_panel, id), st);
     for (int id : {ID_GEAR, ID_MIN, ID_CLOSE}) PaintButton(g, GetDlgItem(g_panel, id), st);
 }
 
@@ -619,6 +624,9 @@ static void Layout() {
     Place(ID_PAUSE, kW - kPad - 56, kStripY - 70, 56, 56);
     Place(ID_OPTIMIZE, kPad + 240, kStripY - 45, 108, 30);
     SetWindowPos(g_strip, nullptr, S(kPad - kRing), S(kStripY - kRing), StripWidth(), S(kTileH + 2 * kRing), SWP_NOZORDER | SWP_NOACTIVATE);
+    Place(ID_DISPLAY, kPad, 12, 118, 34);
+    Place(ID_FIT, kPad + 126, 12, 90, 34);
+    Place(ID_FPS, kPad + 224, 12, 116, 34);
     Place(ID_GEAR, kW - 138, 12, 38, 34);
     Place(ID_MIN, kW - 96, 12, 38, 34);
     Place(ID_CLOSE, kW - 54, 12, 38, 34);
@@ -766,7 +774,11 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         } else if (id == IDOK) {  // Enter
             SendMessageW(GetFocus(), BM_CLICK, 0, 0);
         } else if (l && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DBLCLK)) {
-            if (id == ID_GEAR) ShowSheet(!g_sheet);
+            if (id == ID_DISPLAY || id == ID_FIT || id == ID_FPS) {
+                RECT r;
+                GetWindowRect(HWND(l), &r);
+                DisplayMenu(id, {r.left, r.bottom});
+            } else if (id == ID_GEAR) ShowSheet(!g_sheet);
             else if (id == ID_TITLE) PostMessageW(g_panel, WM_APP, 0, 0);
             else if (id == ID_MIN) ShowWindow(g_panel, SW_MINIMIZE);
             else if (id == ID_CLOSE) PostMessageW(g_panel, WM_CLOSE, 0, 0);
@@ -1062,6 +1074,8 @@ void PanelRefresh() {
         if (i < int(g_shown.size())) g_scroll = std::clamp(g_scroll, std::max(0, right - StripWidth()), left);
         PlaceTiles();
     }
+    for (int id : {ID_DISPLAY, ID_FIT, ID_FPS})
+        SetDlgItemTextW(g_panel, id, DisplayLabel(id).c_str());
     SetDlgItemTextW(g_panel, ID_UPDATE, UpdateLabel());
     SetDlgItemTextW(g_panel, ID_PAUSE, st.userPaused ? L"Play" : L"Pause");
     ShowWindow(GetDlgItem(g_panel, ID_PAUSE), st.video.empty() || g_sheet ? SW_HIDE : SW_SHOWNA);
@@ -1130,6 +1144,7 @@ void PanelShow() {
     SendMessageW(edit, EM_SETLIMITTEXT, 60, 0);
     SetWindowSubclass(edit, EditProc, 1, 0);
     AddButton(g_panel, ID_TITLE, L"Rename");
+    for (int id : {ID_DISPLAY, ID_FIT, ID_FPS}) AddButton(g_panel, id, L"");
     AddButton(g_panel, ID_GEAR, L"Settings");
     AddButton(g_panel, ID_MIN, L"Minimize");
     AddButton(g_panel, ID_CLOSE, L"Close");

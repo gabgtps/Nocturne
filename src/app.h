@@ -7,12 +7,13 @@
 #include <string>
 #include <vector>
 
+constexpr UINT WM_APP_FRAME = WM_APP + 4;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_MEDIA = WM_APP + 2;     // wParam: event, lParam: generasi pemutar
 constexpr UINT WM_APP_OPTIMIZE = WM_APP + 3;  // wParam: persen, OPT_DONE, atau OPT_FAILED
 enum { OPT_DONE = 1000, OPT_FAILED };
 
-enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE };
+enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE, ID_DISPLAY, ID_FIT, ID_FPS };
 enum { ID_ITEM = 1000, ID_REMOVE = 5000 };  // + indeks koleksi
 
 // main.cpp
@@ -43,6 +44,21 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
 HWND CreateWallpaperWindow(HINSTANCE inst);  // nullptr kalau desktop belum siap
 void FitWallpaperWindow(HWND wall);          // samakan ukuran & urutan di belakang ikon
 void RestoreDesktop();
+
+enum class Fit { Fill, FitInside, Stretch, Center };
+struct Display {
+    RECT bounds;
+    std::wstring key, name, path;
+};
+std::vector<Display> EnumerateDisplays();
+const std::vector<Display>& Displays();
+const std::wstring& PreviewPath();
+Fit WallpaperFit();
+int FrameLimit();
+std::wstring DisplayLabel(int id);
+void DisplayMenu(int id, POINT point);
+void PlayerSyncDisplays();
+void PlayerFrame();
 
 // monitor.cpp
 std::vector<RECT> GetMonitors();

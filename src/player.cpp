@@ -3,6 +3,8 @@
 #include <atomic>
 #include <d3d11_4.h>
 #include <dcomp.h>
+#include <dxgi1_2.h>
+#include <chrono>
 #include <deque>
 #include <mfapi.h>
 #include <mfmediaengine.h>
@@ -11,8 +13,31 @@
 using Microsoft::WRL::ComPtr;
 #include "startup.h"
 
-// Media engine menggambar ke swapchain-nya sendiri dan DWM langsung menampilkannya,
-// jadi aplikasi ini tidak punya loop render.
+// Original uses the media engine swapchain. Capped streams share one presentation timer.
+struct Output {
+    SIZE size{}, native{};
+    ComPtr<IUnknown> content;
+    ComPtr<IDXGISwapChain1> chain;
+};
+struct Extra {
+    std::wstring path;
+    LONG generation;
+    ComPtr<IMFMediaEngineEx> engine;
+    Output output;
+    bool capped, ready = false;
+};
+static std::vector<Extra> extras;
+static LONG nextExtra;
+static Output primary;
+static PTP_TIMER frameTimer;
+using Clock = std::chrono::steady_clock;
+static Clock::time_point deadline;
+static void ScheduleFrame();
+static void Compose();
+static Output& OutputFor(const std::wstring& path) {
+    for (auto& e : extras) if (!_wcsicmp(e.path.c_str(), path.c_str())) return e.output;
+    return primary;
+}
 
 static HWND g_notify;
 static HWND g_wall;
@@ -24,13 +49,12 @@ static UINT_PTR g_preloadTimer;
 static std::wstring g_pendingSource;
 constexpr UINT_PTR kPreloadSource = 3, kPlaybackSource = 4;
 static UINT_PTR g_sourceTimer;
-static SIZE g_surface;
 static ComPtr<ID3D11Device> g_d3d;
 static ComPtr<IMFDXGIDeviceManager> g_manager;
 static ComPtr<IDCompositionDevice> g_dcomp;
 static ComPtr<IDCompositionTarget> g_target;
 static ComPtr<IDCompositionVisual> g_root;
-static ComPtr<IUnknown> g_content;
+static ComPtr<IDCompositionSurface> backdrop;
 static ComPtr<IDCompositionSurface> g_startSurface;
 static double g_startTime;
 static bool g_swapReady;
@@ -99,18 +123,21 @@ static void CancelPendingSource() {
     g_pendingSource.clear();
 }
 
+static void Retire(ComPtr<IMFMediaEngineEx> engine) {
+    if (!engine) return;
+    if (g_retireWork) {
+        std::lock_guard<std::mutex> guard(g_retireLock);
+        g_retired.push_back(std::move(engine));
+        SubmitThreadpoolWork(g_retireWork);
+    } else {
+        engine->Shutdown();
+    }
+}
+
 static void RetirePrevious() {
     if (g_retireTimer) KillTimer(g_notify, g_retireTimer);
     g_retireTimer = 0;
-    if (!g_previous) return;
-    if (g_retireWork) {
-        std::lock_guard<std::mutex> guard(g_retireLock);
-        g_retired.push_back(std::move(g_previous));
-        SubmitThreadpoolWork(g_retireWork);
-    } else {
-        g_previous->Shutdown();
-        g_previous.Reset();
-    }
+    Retire(std::move(g_previous));
 }
 
 static void CALLBACK RetireTimeout(HWND, UINT, UINT_PTR, DWORD) { RetirePrevious(); }
@@ -131,7 +158,7 @@ static void CloseEngine(bool switching = false) {
     // Shutdown can stall the shared GPU while the replacement is starting.
     if (!switching || !g_previous || !(g_retireTimer = SetTimer(g_notify, 5, 800, RetireTimeout)))
         RetirePrevious();
-    g_content.Reset();
+    primary = {};
 }
 
 // Swapchain yang sama dipasang di jendela menu, jadi preview hidup tidak butuh decode kedua.
@@ -147,13 +174,14 @@ static void BuildPreview() {
     ComPtr<IDCompositionVisual> root, v, over;
     if (FAILED(g_dcomp->CreateVisual(&root)) || FAILED(g_dcomp->CreateVisual(&v)) || FAILED(g_dcomp->CreateVisual(&over)))
         return;
-    if (g_preload.empty() && g_content && g_surface.cx) {
-        float s = std::max(float(g_pvSize.cx) / g_surface.cx, float(g_pvSize.cy) / g_surface.cy);
-        float dx = (g_pvSize.cx - g_surface.cx * s) / 2, dy = (g_pvSize.cy - g_surface.cy * s) / 2;
+    auto& preview = OutputFor(PreviewPath());
+    if (g_preload.empty() && preview.content && preview.size.cx) {
+        float s = std::max(float(g_pvSize.cx) / preview.size.cx, float(g_pvSize.cy) / preview.size.cy);
+        float dx = (g_pvSize.cx - preview.size.cx * s) / 2, dy = (g_pvSize.cy - preview.size.cy * s) / 2;
         v->SetTransform(D2D_MATRIX_3X2_F{s, 0, 0, s, dx, dy});
         // Clip berlaku di ruang koordinat visual sebelum transform.
         v->SetClip(D2D_RECT_F{-dx / s, -dy / s, (g_pvSize.cx - dx) / s, (g_pvSize.cy - dy) / s});
-        v->SetContent(g_content.Get());
+        v->SetContent(preview.content.Get());
     }
     if (g_overlay) over->SetContent(g_overlay.Get());
     root->AddVisual(v.Get(), TRUE, nullptr);
@@ -200,6 +228,10 @@ void PlayerSetPreview(HWND wnd, SIZE size) {
 bool PlayerInit(HWND notify) {
     g_notify = notify;
     if (FAILED(MFStartup(MF_VERSION))) return false;
+    frameTimer = CreateThreadpoolTimer([](PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) {
+        PostMessageW(g_notify, WM_APP_FRAME, 0, 0);
+    }, nullptr, nullptr);
+    if (!frameTimer) { MFShutdown(); return false; }
     g_retireWork = CreateThreadpoolWork(RetireEngine, nullptr, nullptr);
 
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -233,9 +265,7 @@ bool PlayerAttach(HWND wall) {
 
 void PlayerClose() {
     CloseEngine();
-    if (g_root) g_root->RemoveAllVisuals();
-    BuildPreview();
-    if (g_dcomp) g_dcomp->Commit();
+    Compose();
 }
 
 SIZE PlayerVideoSize() {
@@ -244,12 +274,12 @@ SIZE PlayerVideoSize() {
     return {LONG(w), LONG(h)};
 }
 
-static bool CreateEngine() {
+static bool CreateEngine(ComPtr<IMFMediaEngineEx>& result, LONG generation) {
     ComPtr<IMFMediaEngineClassFactory> factory;
     ComPtr<IMFAttributes> attr;
     ComPtr<IMFMediaEngine> engine;
     ComPtr<Notify> notify;
-    notify.Attach(new Notify(g_gen));
+    notify.Attach(new Notify(generation));
     if (FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
         FAILED(MFCreateAttributes(&attr, 3)))
         return false;
@@ -258,18 +288,18 @@ static bool CreateEngine() {
     attr->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, g_manager.Get());
     attr->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
     if (FAILED(factory->CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE, attr.Get(), &engine)) ||
-        FAILED(engine.As(&g_engine)))
+        FAILED(engine.As(&result)))
         return false;
 
-    g_engine->SetLoop(TRUE);
-    g_engine->SetAutoPlay(FALSE);
+    result->SetLoop(TRUE);
+    result->SetAutoPlay(FALSE);
     return true;
 }
 
 
 void PlayerPrepare() {
-    if (!g_engine) g_prepared = CreateEngine();
-    startup::Start({}, g_notify, g_gen);
+    if (!g_engine) g_prepared = CreateEngine(g_engine, g_gen);
+    if (!FrameLimit()) startup::Start({}, g_notify, g_gen);
 }
 
 static void CALLBACK PausePreload(HWND, UINT, UINT_PTR timer, DWORD) {
@@ -292,7 +322,7 @@ static bool OpenSource(const std::wstring& path) {
     }
     if (g_engine && !g_prepared) PlayerClose();
     g_prepared = false;
-    if (!g_engine && !CreateEngine()) return false;
+    if (!g_engine && !CreateEngine(g_engine, g_gen)) return false;
     BSTR url = SysAllocString(path.c_str());
     HRESULT hr = g_engine->SetSource(url);
     SysFreeString(url);
@@ -317,7 +347,7 @@ bool PlayerOpen(const std::wstring& path) {
     if (g_preload.empty() && !g_prepared && g_engine) CloseEngine(true);
     if (!g_engine && g_pvWnd) PlayerPrepare();
     // Let the fast reader deliver initial frames before both decoders compete.
-    if (g_engine && g_prepared && !g_paused && startup::Start(path, g_notify, g_gen)) {
+    if (!FrameLimit() && g_engine && g_prepared && !g_paused && startup::Start(path, g_notify, g_gen)) {
         g_pendingSource = path;
         g_sourceTimer = SetTimer(g_notify, kPlaybackSource, 95, BeginSource);
         if (g_sourceTimer) return true;
@@ -340,21 +370,45 @@ void PlayerPreload(const std::wstring& path) {
     if (!g_sourceTimer) g_pendingSource.clear();
 }
 
-static void AttachVideo(const std::vector<RECT>& monitors) {
+static void Compose() {
+    if (!g_dcomp || !g_root) return;
     int ox = GetSystemMetrics(SM_XVIRTUALSCREEN), oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     g_root->RemoveAllVisuals();
-    for (auto& m : monitors) {
+    for (auto& d : Displays()) {
+        auto& out = OutputFor(d.path);
+        if (!out.content || (&out == &primary && !g_preload.empty())) continue;
+        auto& m = d.bounds;
         float mw = float(m.right - m.left), mh = float(m.bottom - m.top);
-        float s = std::max(mw / g_surface.cx, mh / g_surface.cy);
-        float dx = (mw - g_surface.cx * s) / 2, dy = (mh - g_surface.cy * s) / 2;
-
+        float sx = mw / out.size.cx, sy = mh / out.size.cy;
+        switch (WallpaperFit()) {
+        case Fit::Fill: sx = sy = std::max(sx, sy); break;
+        case Fit::FitInside: sx = sy = std::min(sx, sy); break;
+        case Fit::Center:
+            sx = out.native.cx ? float(out.native.cx) / out.size.cx : 1;
+            sy = out.native.cy ? float(out.native.cy) / out.size.cy : 1;
+            break;
+        case Fit::Stretch: break;
+        }
+        float dx = (mw - out.size.cx * sx) / 2, dy = (mh - out.size.cy * sy) / 2;
         ComPtr<IDCompositionVisual> frame, video;
-        if (FAILED(g_dcomp->CreateVisual(&frame)) || FAILED(g_dcomp->CreateVisual(&video))) return;
+        if (FAILED(g_dcomp->CreateVisual(&frame)) || FAILED(g_dcomp->CreateVisual(&video))) continue;
         frame->SetOffsetX(float(m.left - ox));
         frame->SetOffsetY(float(m.top - oy));
         frame->SetClip(D2D_RECT_F{0, 0, mw, mh});
-        video->SetTransform(D2D_MATRIX_3X2_F{s, 0, 0, s, dx, dy});
-        video->SetContent(g_content.Get());
+        video->SetTransform(D2D_MATRIX_3X2_F{sx, 0, 0, sy, dx, dy});
+        video->SetContent(out.content.Get());
+        if (dx > 0.5f || dy > 0.5f) {
+            if (!backdrop && SUCCEEDED(g_dcomp->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &backdrop))) {
+                DWORD black = 0xff000000;
+                if (!UploadSurface(backdrop.Get(), &black, {1, 1})) backdrop.Reset();
+            }
+            ComPtr<IDCompositionVisual> bars;
+            if (backdrop && SUCCEEDED(g_dcomp->CreateVisual(&bars))) {
+                bars->SetContent(backdrop.Get());
+                bars->SetTransform(D2D_MATRIX_3X2_F{mw, 0, 0, mh, 0, 0});
+                frame->AddVisual(bars.Get(), FALSE, nullptr);
+            }
+        }
         frame->AddVisual(video.Get(), TRUE, nullptr);
         g_root->AddVisual(frame.Get(), TRUE, nullptr);
     }
@@ -381,69 +435,187 @@ static void PresentStartup() {
     }
     g_startTime = next.time;
     if (first) {
-        g_surface = size;
-        g_content = g_startSurface;
-        AttachVideo(GetMonitors());
+        primary.size = size;
+        primary.content = g_startSurface;
+        Compose();
     } else g_dcomp->Commit();
 }
 
-void PlayerLayout() {
-    if (!g_ready || !g_root || g_startSurface) return;
-    auto monitors = GetMonitors();
-    if (monitors.empty()) return;
-    DWORD vw = 0, vh = 0;
-    if (FAILED(g_engine->GetNativeVideoSize(&vw, &vh)) || !vw || !vh) return;
-
-    // Permukaan video seukuran monitor terbesar, dipotong tengah supaya layar penuh tanpa gepeng.
-    g_surface = {0, 0};
-    for (auto& m : monitors)
-        if ((m.right - m.left) * (m.bottom - m.top) > g_surface.cx * g_surface.cy)
-            g_surface = {m.right - m.left, m.bottom - m.top};
-    double va = double(vw) / vh, sa = double(g_surface.cx) / g_surface.cy;
+static bool Configure(IMFMediaEngineEx* engine, Output& out) {
+    DWORD w = 0, h = 0;
+    if (FAILED(engine->GetNativeVideoSize(&w, &h)) || !w || !h) return false;
+    // Preserve the whole source for portrait and landscape crops, without a 4K
+    // presentation buffer when every output is smaller.
+    SIZE native{LONG(w), LONG(h)};
+    double scale = 0;
+    for (auto& d : Displays()) {
+        if (&OutputFor(d.path) != &out) continue;
+        auto& r = d.bounds;
+        scale = std::max({scale, double(r.right - r.left) / w, double(r.bottom - r.top) / h});
+    }
+    if (scale > 0 && scale < 1) {
+        w = (DWORD(w * scale + 1) & ~1u);
+        h = (DWORD(h * scale + 1) & ~1u);
+        if (!w || !h) return false;
+    }
+    if (out.size.cx != LONG(w) || out.size.cy != LONG(h)) out = {};
+    else if (out.content && out.native.cx == native.cx && out.native.cy == native.cy) return true;
+    out.native = native;
+    out.size = {LONG(w), LONG(h)};
+    if (FrameLimit()) {
+        if (out.chain) return true;
+        ComPtr<IDXGIDevice> device;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        if (FAILED(g_d3d.As(&device)) || FAILED(device->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateSwapChainForComposition(g_d3d.Get(), &desc, nullptr, &out.chain))) return false;
+        out.content = out.chain;
+        return true;
+    }
+    RECT dst{0, 0, LONG(w), LONG(h)};
     MFVideoNormalizedRect src{0, 0, 1, 1};
-    if (va > sa) {
-        float cut = float((1 - sa / va) / 2);
-        src.left = cut;
-        src.right = 1 - cut;
-    } else {
-        float cut = float((1 - va / sa) / 2);
-        src.top = cut;
-        src.bottom = 1 - cut;
+    if (FAILED(engine->UpdateVideoStream(&src, &dst, nullptr))) return false;
+    if (!out.content) {
+        HANDLE handle = nullptr;
+        if (FAILED(engine->GetVideoSwapchainHandle(&handle)) || !handle) return false;
+        g_dcomp->CreateSurfaceFromHandle(handle, &out.content);
+        CloseHandle(handle);
     }
-    RECT dst{0, 0, g_surface.cx, g_surface.cy};
-    g_engine->UpdateVideoStream(&src, &dst, nullptr);
-    if (!g_content) {
-        HANDLE h = nullptr;
-        if (FAILED(g_engine->GetVideoSwapchainHandle(&h)) || !h) return;
-        g_dcomp->CreateSurfaceFromHandle(h, &g_content);
-        CloseHandle(h);
-        if (!g_content) return;
-    }
-    if (!g_preload.empty()) return;
+    return out.content != nullptr;
+}
 
-    AttachVideo(monitors);
+static void ScheduleFrame() {
+    if (!frameTimer) return;
+    if (!FrameLimit() || g_paused || ((!primary.chain || !g_preload.empty()) &&
+        std::none_of(extras.begin(), extras.end(), [](auto& e) { return e.output.chain != nullptr; }))) {
+        SetThreadpoolTimer(frameTimer, nullptr, 0, 0);
+        deadline = {};
+        return;
+    }
+    auto now = Clock::now();
+    if (deadline < now) deadline = now;
+    LARGE_INTEGER delay;
+    delay.QuadPart = -1 - std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count() / 100;
+    FILETIME due{delay.LowPart, DWORD(delay.HighPart)};
+    SetThreadpoolTimer(frameTimer, &due, 0, 0);
+}
+
+static void PresentFrame(IMFMediaEngineEx* engine, Output& out) {
+    LONGLONG pts;
+    if (!engine || !out.chain || engine->OnVideoStreamTick(&pts) != S_OK) return;
+    ComPtr<ID3D11Texture2D> buffer;
+    RECT dst{0, 0, out.size.cx, out.size.cy};
+    MFVideoNormalizedRect src{0, 0, 1, 1};
+    MFARGB black{0, 0, 0, 255};
+    if (SUCCEEDED(out.chain->GetBuffer(0, IID_PPV_ARGS(&buffer))) &&
+        SUCCEEDED(engine->TransferVideoFrame(buffer.Get(), &src, &dst, &black)))
+        out.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+}
+
+void PlayerFrame() {
+    if (g_paused || !FrameLimit() || deadline == Clock::time_point{}) return;
+    if (Clock::now() >= deadline) {
+        if (g_preload.empty()) PresentFrame(g_engine.Get(), primary);
+        for (auto& e : extras) PresentFrame(e.engine.Get(), e.output);
+        auto period = std::chrono::nanoseconds(1000000000 / FrameLimit());
+        deadline += std::chrono::duration_cast<Clock::duration>(period);
+        if (deadline < Clock::now()) deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(period);
+    }
+    ScheduleFrame();
+}
+
+void PlayerLayout() {
+    if (g_ready && !g_startSurface && !Configure(g_engine.Get(), primary) && FrameLimit())
+        PostMessageW(g_notify, WM_APP_MEDIA, MF_MEDIA_ENGINE_EVENT_ERROR, g_gen);
+    Compose();
+    ScheduleFrame();
 }
 
 void PlayerSetPaused(bool paused) {
     g_paused = paused;
-    if (!g_ready) return;
-    if (!g_preload.empty()) {
-        if (paused) g_engine->Pause();
-        return;
+    for (auto& e : extras) if (e.ready) {
+        if (paused) e.engine->Pause();
+        else e.engine->Play();
     }
+    ScheduleFrame();
+    if (!g_ready) return;
     if (paused) g_engine->Pause();
-    else g_engine->Play();
+    else if (g_preload.empty()) g_engine->Play();
+}
+
+void PlayerSyncDisplays() {
+    auto& screens = Displays();
+    if (!g_dcomp || screens.empty()) return;
+    std::erase_if(extras, [&](Extra& e) {
+        if (e.engine && e.capped == bool(FrameLimit()) && _wcsicmp(e.path.c_str(), screens.front().path.c_str()) &&
+            std::any_of(screens.begin(), screens.end(), [&](auto& d) { return !_wcsicmp(d.path.c_str(), e.path.c_str()); }))
+            return false;
+        Retire(std::move(e.engine));
+        return true;
+    });
+    for (auto& d : screens) {
+        if (d.path.empty() || !_wcsicmp(d.path.c_str(), screens.front().path.c_str()) ||
+            &OutputFor(d.path) != &primary) continue;
+        auto& e = extras.emplace_back(Extra{d.path, --nextExtra, {}, {}, bool(FrameLimit())});
+        if (!CreateEngine(e.engine, e.generation)) {
+            PostMessageW(g_notify, WM_APP_MEDIA, MF_MEDIA_ENGINE_EVENT_ERROR, e.generation);
+            continue;
+        }
+        BSTR url = SysAllocString(d.path.c_str());
+        HRESULT hr = e.engine->SetSource(url);
+        SysFreeString(url);
+        if (FAILED(hr)) PostMessageW(g_notify, WM_APP_MEDIA, MF_MEDIA_ENGINE_EVENT_ERROR, e.generation);
+    }
+    for (auto& e : extras) if (e.ready) Configure(e.engine.Get(), e.output);
+    PlayerLayout();
+}
+
+static bool ExtraEvent(Extra& e, WPARAM ev) {
+    if (!e.engine) return ev != MF_MEDIA_ENGINE_EVENT_ERROR;
+    if (ev == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) {
+        e.ready = e.engine->HasVideo() && (e.capped || SUCCEEDED(e.engine->EnableWindowlessSwapchainMode(TRUE)));
+        if (!e.ready) ev = MF_MEDIA_ENGINE_EVENT_ERROR;
+        else if (!g_paused) e.engine->Play();
+    }
+    if (ev == MF_MEDIA_ENGINE_EVENT_ERROR) {
+        e.engine->Shutdown();
+        e.engine.Reset();
+        e.ready = false;
+        e.output = {};
+    } else if (e.ready) {
+        if (!e.capped && ev != MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) e.output.content.Reset();
+        if (!Configure(e.engine.Get(), e.output) && e.capped)
+            PostMessageW(g_notify, WM_APP_MEDIA, MF_MEDIA_ENGINE_EVENT_ERROR, e.generation);
+    }
+    Compose();
+    ScheduleFrame();
+    return ev != MF_MEDIA_ENGINE_EVENT_ERROR;
 }
 
 static void SwitchToEngine() {
     startup::Stop();
     g_startSurface.Reset();
-    g_content.Reset();
+    primary.content.Reset();
     PlayerLayout();
     RetirePrevious();
 }
 
 bool PlayerOnEvent(WPARAM ev, LPARAM gen) {
+    if (gen < 0) {
+        for (auto& e : extras) if (e.generation == gen) return ExtraEvent(e, ev);
+        return true;
+    }
     if (gen != g_gen || !g_engine) return true;
     if (ev == startup::frame) {
         if (g_swapReady && g_startSurface && g_startTime >= 0.30) SwitchToEngine();
@@ -458,11 +630,13 @@ bool PlayerOnEvent(WPARAM ev, LPARAM gen) {
     bool preloading = !g_preload.empty();
     switch (ev) {
     case MF_MEDIA_ENGINE_EVENT_ERROR:
-        CloseEngine();
+        PlayerClose();
+        ScheduleFrame();
         return preloading;
     case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
-        if (!g_engine->HasVideo() || FAILED(g_engine->EnableWindowlessSwapchainMode(TRUE))) {
-            CloseEngine();
+        if (!g_engine->HasVideo() || (!FrameLimit() && FAILED(g_engine->EnableWindowlessSwapchainMode(TRUE)))) {
+            PlayerClose();
+            ScheduleFrame();
             return preloading;
         }
         g_ready = true;
@@ -475,11 +649,16 @@ bool PlayerOnEvent(WPARAM ev, LPARAM gen) {
             PlayerSetPaused(g_paused);
         break;
     default:  // FORMATCHANGE / FIRSTFRAMEREADY: swapchain bisa berganti
+        if (FrameLimit()) {
+            PlayerLayout();
+            RetirePrevious();
+            break;
+        }
         if (ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) g_swapReady = true;
         if (g_startSurface && (!g_swapReady || (!g_paused && startup::running))) break;
         if (g_swapReady) SwitchToEngine();
         else {
-            g_content.Reset();
+            primary.content.Reset();
             PlayerLayout();
         }
     }
@@ -491,6 +670,15 @@ bool PlayerDeviceLost() {
 }
 
 void PlayerShutdown() {
+    if (frameTimer) {
+        SetThreadpoolTimer(frameTimer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(frameTimer, TRUE);
+        CloseThreadpoolTimer(frameTimer);
+        frameTimer = nullptr;
+    }
+    deadline = {};
+    for (auto& e : extras) if (e.engine) e.engine->Shutdown();
+    extras.clear();
     CloseEngine();
     if (startup::worker.joinable()) startup::worker.join();
     if (g_retireWork) {
@@ -502,6 +690,7 @@ void PlayerShutdown() {
     }
     g_overlay.Reset();
     g_pvTarget.Reset();
+    backdrop.Reset();
     g_root.Reset();
     g_target.Reset();
     g_dcomp.Reset();

@@ -10,6 +10,26 @@ std::vector<RECT> GetMonitors() {
     return out;
 }
 
+std::vector<Display> EnumerateDisplays() {
+    std::vector<Display> out;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR h, HDC, LPRECT r, LPARAM param) -> BOOL {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(h, &info)) return TRUE;
+        DISPLAY_DEVICEW dev{};
+        dev.cb = sizeof(dev);
+        std::wstring key = info.szDevice;
+        if (EnumDisplayDevicesW(info.szDevice, 0, &dev, EDD_GET_DEVICE_INTERFACE_NAME) && *dev.DeviceID)
+            key = dev.DeviceID;
+        std::wstring name = info.szDevice;
+        name = L"Display " + name.substr(name.find_last_not_of(L"0123456789") + 1);
+        auto& list = *reinterpret_cast<std::vector<Display>*>(param);
+        list.insert(info.dwFlags & MONITORINFOF_PRIMARY ? list.begin() : list.end(), Display{*r, key, name, {}});
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&out));
+    return out;
+}
+
 struct CoverState {
     std::vector<RECT> monitors;
     std::vector<bool> covered;

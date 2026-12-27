@@ -7,6 +7,9 @@
 
 Nocturne plays a muted, looping video behind your desktop icons. Drop a video into the panel, switch between wallpapers in your library, and control playback from the system tray.
 
+- Choose **All displays** or a specific display before selecting a video. The first wallpaper initializes all displays. Screens sharing a video use one decoder.
+- Choose **Fill** (crop), **Fit** (letterbox), **Stretch**, or **Center** (original size). This setting applies to all displays.
+- Keep **Original FPS** for native playback or limit presentation to 24, 30 or 60 FPS across displays. The limit does not change playback speed or guarantee lower decoder usage.
 - Pause automatically on battery power or when apps cover all monitors.
 - Preview the wallpaper in the panel using the same video surface as the desktop.
 - Create a smaller H.264 copy of an oversized video while keeping the original.
