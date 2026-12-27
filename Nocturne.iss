@@ -1,4 +1,4 @@
-#define Version "1.0.0"
+#define Version GetStringFileInfo("Nocturne.exe", "ProductVersion")
 
 [Setup]
 AppId={{32F95FBE-9046-40EF-83C0-D32B22588D94}

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "../obj/version.h"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <objidl.h>
@@ -451,7 +452,7 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
         int ax = kW - kSheet + 28;
         Text(g, L"Settings", Box(ax, 70, 240, 54), *g_fTitle, C(kText));
         Text(g, L"About", Box(ax, 312, 240, 28), *g_fHead, C(kText));
-        Text(g, L"Nocturne 1.0", Box(ax, 344, 280, 20), *g_fSmall, C(kText));
+        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 344, 280, 20), *g_fSmall, C(kText));
         Text(g, L"Your videos and settings stay on this PC.", Box(ax, 370, 290, 20), *g_fSmall, C(kMuted));
         Text(g, L"No account, no ads, no data collected.", Box(ax, 390, 290, 20), *g_fSmall, C(kMuted));
         Text(g, L"Closing this window keeps", Box(ax, kH - 78, 190, 20), *g_fSmall, C(kMuted));

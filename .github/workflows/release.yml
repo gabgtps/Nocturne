@@ -1,0 +1,105 @@
+name: Release Windows installer
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Validate release version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
+            throw 'Expected a stable tag such as v1.0.1'
+          }
+          $version = $tag.Substring(1)
+          foreach ($part in $version.Split('.')) {
+            if ([int]$part -gt 65535) { throw 'Windows version components cannot exceed 65535' }
+          }
+          "NOCTURNE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Windows x64
+        shell: cmd
+        run: call build.bat
+
+      - name: Install verified Inno Setup 6.7.3
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          if ((Get-FileHash $setup).Hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') {
+            throw 'Inno Setup checksum mismatch'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          $argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="' + $dir + '"'
+          $proc = Start-Process $setup -ArgumentList $argsList -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Inno Setup install failed ($($proc.ExitCode))" }
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+
+      - name: Package and verify installer
+        shell: pwsh
+        run: |
+          & $env:ISCC /Q Nocturne.iss
+          if ($LASTEXITCODE) { throw 'Installer compilation failed' }
+          $name = "Nocturne-Setup-$env:NOCTURNE_VERSION-x64.exe"
+          foreach ($file in @('Nocturne.exe', "dist/$name")) {
+            if ((Get-Item $file).VersionInfo.ProductVersion.Trim() -ne $env:NOCTURNE_VERSION) {
+              throw "Incorrect version in $file"
+            }
+          }
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii -NoNewline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            dist/Nocturne-Setup-*-x64.exe
+            dist/Nocturne-Setup-*-x64.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          name="Nocturne-Setup-${tag#v}-x64.exe"
+          sha256sum --check "$name.sha256"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Refusing to replace it."
+            exit 1
+          fi
+          gh release create "$tag" "$name" "$name.sha256" --verify-tag \
+            --title "Nocturne $tag" --generate-notes \
+            --notes "Download **$name** for Windows 10 or 11 (x64). This build is unsigned. The SHA-256 checksum is included in the release assets."

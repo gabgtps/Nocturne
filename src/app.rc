@@ -1,4 +1,5 @@
 #include <winver.h>
+#include "../obj/version.h"
 1 ICON "../assets/frames.ico"
 2 RCDATA "../assets/twilight.png"
 3 RCDATA "../assets/Cormorant-500.ttf"
@@ -8,8 +9,8 @@
 7 RCDATA "../assets/decoder-av1.mp4"
 8 RCDATA "../LICENSE"
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION NOCTURNE_FILE_VERSION
+PRODUCTVERSION NOCTURNE_FILE_VERSION
 FILETYPE VFT_APP
 BEGIN
   BLOCK "StringFileInfo"
@@ -17,9 +18,9 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "Nocturne"
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", NOCTURNE_VERSION
       VALUE "ProductName", "Nocturne"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "ProductVersion", NOCTURNE_VERSION
       VALUE "OriginalFilename", "Nocturne.exe"
     END
   END

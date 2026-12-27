@@ -27,3 +27,16 @@ Build from the repository root using the [README](README.md). Keep each pull req
 Include the Windows build, GPU, scaling, monitor refresh rate, steps to reproduce, and expected and actual behavior. For video issues, include the codec and dimensions. Remove personal paths, account names and private media from screenshots and logs.
 
 Keep local videos, generated binaries, signing keys and settings out of pull requests. If you contribute an asset, document its origin and license.
+
+## Publishing a release
+
+Push a new stable tag on the commit you want to ship. For example, to release version 1.0.1 from the current commit, run the following commands once.
+
+~~~powershell
+git tag -a v1.0.1 -m "Nocturne v1.0.1"
+git push origin v1.0.1
+~~~
+
+The [release workflow](.github/workflows/release.yml) accepts new `vMAJOR.MINOR.PATCH` tags. It builds the tagged source, checks both Windows version fields, and publishes the x64 installer, a SHA-256 file and generated notes. It uses the built-in GitHub token. Builds are unsigned until code signing is configured.
+
+Check **Actions â†’ Release Windows installer** for progress. If a build fails, rerun the failed job. Existing releases are never overwritten. Use a new version for fixes.

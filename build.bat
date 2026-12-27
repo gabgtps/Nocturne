@@ -5,6 +5,10 @@ cd /d "%~dp0"
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist obj mkdir obj
+set "version=1.0.0"
+if defined NOCTURNE_VERSION set "version=%NOCTURNE_VERSION%"
+>obj\version.h echo #define NOCTURNE_VERSION "%version%"
+>>obj\version.h echo #define NOCTURNE_FILE_VERSION %version:.=,%,0
 rc /nologo /fo obj\app.res src\app.rc || exit /b 1
 cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O1 /GL /MT /DNDEBUG /Foobj\ src\*.cpp obj\app.res /FeNocturne.exe ^
   /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:src\app.manifest ^
