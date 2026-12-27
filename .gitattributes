@@ -1,0 +1,12 @@
+* text=auto
+*.bat text eol=crlf
+*.iss text eol=crlf
+*.rc text eol=crlf
+*.cpp text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.png binary
+*.ico binary
+*.ttf binary
+*.mp4 binary

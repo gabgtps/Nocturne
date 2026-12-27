@@ -1,0 +1,44 @@
+# Local settings, user media and optimized copies
+*.ini
+*.log
+/Library/
+/videos/
+*.mp4
+*.mkv
+*.mov
+*.m4v
+*.avi
+*.webm
+*.wmv
+
+# Only resources used by the application and installer
+/assets/*
+!/assets/frames.svg
+!/assets/frames.ico
+!/assets/twilight.png
+!/assets/Cormorant-500.ttf
+!/assets/Cormorant-600.ttf
+!/assets/Cormorant-OFL.txt
+!/assets/decoder-init.mp4
+!/assets/decoder-av1.mp4
+
+# Build output and local tools
+/obj/
+/dist/
+/build/
+*.exe
+*.obj
+*.pdb
+*.res
+*.zip
+*.user
+.vs/
+.vscode/
+.idea/
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+Thumbs.db
+Desktop.ini

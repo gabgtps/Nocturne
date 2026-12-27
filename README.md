@@ -1,0 +1,66 @@
+<p align="center"><img src="assets/frames.svg" width="64" alt=""></p>
+<h1 align="center">Nocturne</h1>
+<p align="center">Turn local videos into live wallpapers on Windows.</p>
+<p align="center"><strong>Windows 10 &amp; 11 · x64 · C++17 · MIT</strong></p>
+
+<p align="center"><img src="assets/twilight.png" width="640" alt="Nocturne’s default artwork showing the Tokyo skyline at dusk"></p>
+
+Nocturne plays a muted, looping video behind your desktop icons. Drop a video into the panel, switch between wallpapers in your library, and control playback from the system tray.
+
+- Pause automatically on battery power or when apps cover all monitors.
+- Preview the wallpaper in the panel using the same video surface as the desktop.
+- Create a smaller H.264 copy of an oversized video while keeping the original.
+- Start with Windows and keep the wallpaper running when the panel closes.
+
+## Get started
+
+1. Build the app using the instructions below, or run the setup executable if you have a packaged release.
+2. Open **Nocturne** and choose **Add video**, or drag a video onto the panel.
+3. Open **Settings** to adjust playback and startup. To stop Nocturne completely, choose **Quit** from the tray menu.
+
+Playback uses Windows Media Foundation and Direct3D 11. Codec availability depends on your Windows installation and graphics hardware. If a video does not play, try an H.264 MP4.
+
+## Build from source
+
+Use Windows x64 with Visual Studio 2022 or Build Tools, the **Desktop development with C++** workload, and a Windows 11 SDK. Run these commands from the repository root in PowerShell.
+
+~~~powershell
+.\build.bat
+.\Nocturne.exe
+~~~
+
+The build produces a standalone executable in the repository root. Quit any copy running from that location before rebuilding.
+
+### Build the installer
+
+Install Inno Setup 6.7.3 and run the following command after building the executable.
+
+~~~powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" .\Nocturne.iss
+~~~
+
+The installer is written to `dist/`. It installs per user and offers an optional desktop shortcut.
+
+### Command line
+
+| Command | Behavior |
+| --- | --- |
+| `Nocturne.exe` | Show the panel |
+| `Nocturne.exe --background` | Start in the tray |
+| `Nocturne.exe "D:\Videos\night.mp4"` | Open a local video on startup |
+
+If Nocturne is already running, launching it again brings up the existing panel.
+
+## Storage and privacy
+
+The application stores video paths, titles and preferences in `nocturne.ini` beside the executable. Optimized copies go into the adjacent `Library/` folder. Use a writable folder for portable builds. Do not share your INI file in bug reports.
+
+The startup toggle uses the current user's Windows Run registry key. On a normal launch, Nocturne also checks for the legacy Latar application and migrates its startup entry if present.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for a source map, smoke tests and reporting guidelines. The Windows build workflow checks compilation on pushes to main and pull requests.
+
+## License and assets
+
+The source code is available under the [MIT License](LICENSE). Cormorant Garamond is distributed under the [SIL Open Font License 1.1](assets/Cormorant-OFL.txt). See [NOTICE.md](NOTICE.md) for asset origins.

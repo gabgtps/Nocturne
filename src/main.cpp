@@ -1,0 +1,519 @@
+#include "app.h"
+#include <algorithm>
+#include <shobjidl.h>
+#include <wrl.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <wtsapi32.h>
+
+constexpr UINT_PTR kTimer = 1;
+static const wchar_t kName[] = L"Nocturne";
+static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static HINSTANCE g_inst;
+static HWND g_main, g_wall;
+static UINT g_taskbarCreated, g_showMsg;
+static NOTIFYICONDATAW g_tray{sizeof g_tray};
+static std::wstring g_ini, g_video;
+static bool g_userPaused, g_locked, g_displayOff, g_picking;
+static bool g_batteryPause = true;
+static bool g_coveredPause = true;
+static bool g_paused;
+static const wchar_t* g_status = L"";
+static const wchar_t* g_error;
+static std::vector<std::wstring> g_library, g_titles;  // g_titles sejajar dengan g_library
+static Notice g_notice;
+static int g_progress;
+static std::wstring g_optSrc, g_optDst;
+
+static std::wstring ExePath() {
+    std::wstring p(32768, 0);
+    p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size())));
+    return p;
+}
+
+static bool SamePath(const std::wstring& a, const std::wstring& b) { return !_wcsicmp(a.c_str(), b.c_str()); }
+
+static std::wstring NewTitle() {
+    for (int n = 1;; n++) {
+        std::wstring t = L"Nocturne No. " + std::to_wstring(n);
+        if (std::find(g_titles.begin(), g_titles.end(), t) == g_titles.end()) return t;
+    }
+}
+
+static void AddToLibrary(const std::wstring& path) {
+    for (auto& p : g_library)
+        if (SamePath(p, path)) return;
+    g_library.push_back(path);
+    g_titles.push_back(NewTitle());
+}
+
+static void LoadSettings() {
+    std::wstring exe = ExePath();
+    g_ini = exe.substr(0, exe.find_last_of(L'\\') + 1) + L"nocturne.ini";
+    // BOM UTF-16 supaya path dengan huruf non-Latin tersimpan benar.
+    HANDLE f = CreateFileW(g_ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD n;
+        WriteFile(f, L"\xFEFF", 2, &n, nullptr);
+        CloseHandle(f);
+    }
+    std::wstring buf(32768, 0);
+    buf.resize(GetPrivateProfileStringW(kName, L"video", L"", buf.data(), DWORD(buf.size()), g_ini.c_str()));
+    g_video = buf;
+    std::vector<wchar_t> sec(1 << 18);
+    GetPrivateProfileSectionW(L"Library", sec.data(), DWORD(sec.size()), g_ini.c_str());
+    for (wchar_t* p = sec.data(); *p; p += wcslen(p) + 1)
+        if (wchar_t* eq = wcschr(p, L'=')) {
+            wchar_t t[128];
+            GetPrivateProfileStringW(L"Titles", std::wstring(p, eq).c_str(), L"", t, 128, g_ini.c_str());
+            g_library.push_back(eq + 1);
+            g_titles.push_back(t);
+        }
+    for (auto& t : g_titles)
+        if (t.empty()) t = NewTitle();
+    g_batteryPause = GetPrivateProfileIntW(kName, L"pauseOnBattery", 1, g_ini.c_str()) != 0;
+    g_coveredPause = GetPrivateProfileIntW(kName, L"pauseWhenCovered", 1, g_ini.c_str()) != 0;
+}
+
+static void SaveSettings() {
+    WritePrivateProfileStringW(kName, L"video", g_video.c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(kName, L"pauseOnBattery", g_batteryPause ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(kName, L"pauseWhenCovered", g_coveredPause ? L"1" : L"0", g_ini.c_str());
+    auto save = [](const wchar_t* name, const std::vector<std::wstring>& list) {
+        std::wstring sec;
+        for (size_t i = 0; i < list.size(); i++) sec += std::to_wstring(i) + L"=" + list[i] + L'\0';
+        sec += L'\0';
+        WritePrivateProfileSectionW(name, sec.c_str(), g_ini.c_str());
+    };
+    save(L"Library", g_library);
+    save(L"Titles", g_titles);
+}
+
+static bool StartupEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+static void ToggleStartup() {
+    if (StartupEnabled()) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kName);
+        return;
+    }
+    std::wstring cmd = L"\"" + ExePath() + L"\" --background";
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kName, REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+}
+
+// Nama lama aplikasi ini: tutup yang masih jalan dan pindahkan setelan startup-nya.
+static void ReplaceLatar() {
+    if (HWND old = FindWindowW(L"LatarMain", nullptr)) PostMessageW(old, WM_COMMAND, 107, 0);
+    if (RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Latar") == ERROR_SUCCESS && !StartupEnabled()) ToggleStartup();
+}
+
+static void AddTray() {
+    if (!g_tray.hIcon)
+        g_tray.hIcon = HICON(LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                        GetSystemMetrics(SM_CYSMICON), 0));
+    g_tray.hWnd = g_main;
+    g_tray.uID = 1;
+    g_tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_tray.uCallbackMessage = WM_APP_TRAY;
+    wcscpy_s(g_tray.szTip, kName);
+    Shell_NotifyIconW(NIM_ADD, &g_tray);
+}
+
+static void UpdatePause() {
+    const wchar_t* why = g_userPaused                             ? L"Paused"
+                         : g_locked || g_displayOff                ? L"Paused while the screen is off or locked"
+                         : g_batteryPause && OnBattery()           ? L"Paused to save battery"
+                         : g_coveredPause && AllMonitorsCovered()  ? L"Paused while apps cover the screen"
+                                                                   : nullptr;
+    bool p = why != nullptr;
+    if (p != g_paused) {
+        g_paused = p;
+        PlayerSetPaused(p);
+    }
+    const wchar_t* status = g_video.empty() ? L"Choose a video or drag it here" : g_error ? g_error : why ? why : L"Playing on your desktop";
+    if (status != g_status) {
+        g_status = status;
+        PanelRefresh();
+    }
+}
+
+static void Fail(const wchar_t* text) {
+    g_error = text;
+    UpdatePause();
+    if (PanelWindow()) return;  // sudah terlihat di jendela menu
+    NOTIFYICONDATAW n = g_tray;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(n.szInfoTitle, kName);
+    wcsncpy_s(n.szInfo, text, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+static void OpenVideo() {
+    g_error = nullptr;
+    if (g_notice != Notice::Working) g_notice = Notice::None;
+    if (g_video.empty()) {
+        PlayerClose();
+        PlayerPrepare();
+        return;
+    }
+    if (GetFileAttributesW(g_video.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        PlayerClose();
+        Fail(L"This video was moved or deleted. Choose another one.");
+    } else if (!PlayerOpen(g_video))
+        Fail(L"This video can't be opened. Choose another one.");
+}
+
+HWND GetMainWindow() { return g_main; }
+
+AppState GetAppState() {
+    return {g_video, g_library, g_status, !g_paused && !g_error && !g_video.empty(), g_userPaused, g_batteryPause,
+            g_coveredPause, StartupEnabled(), g_notice, g_progress};
+}
+
+static void Select(const std::wstring& path) {
+    g_video = path;
+    g_userPaused = false;
+    OpenVideo();
+    UpdatePause();
+    PanelRefresh();
+    SaveSettings();
+}
+
+static void CheckSize();
+
+void AddVideos(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    for (auto& p : paths) AddToLibrary(p);
+    Select(paths[0]);
+    CheckSize();
+}
+
+std::wstring TitleOf(const std::wstring& path) {
+    for (size_t i = 0; i < g_library.size(); i++)
+        if (SamePath(g_library[i], path)) return g_titles[i];
+    return kName;
+}
+
+void RenameVideo(const std::wstring& path, const std::wstring& title) {
+    size_t a = title.find_first_not_of(L" \t"), b = title.find_last_not_of(L" \t");
+    if (a == std::wstring::npos) return;
+    for (size_t i = 0; i < g_library.size(); i++)
+        if (SamePath(g_library[i], path)) g_titles[i] = title.substr(a, b - a + 1);
+    SaveSettings();
+    PanelRefresh();
+}
+
+static void RemoveVideo(size_t i) {
+    if (i >= g_library.size()) return;
+    bool current = SamePath(g_library[i], g_video);
+    g_library.erase(g_library.begin() + i);
+    g_titles.erase(g_titles.begin() + i);
+    if (current) Select(g_library.empty() ? L"" : g_library[std::min(i, g_library.size() - 1)]);
+    else SaveSettings(), PanelRefresh();
+}
+
+void PreloadLocalVideo(const std::wstring& file) {
+    if (!g_video.empty() || file.size() < 4 || file[1] != L':' || file[2] != L'\\') return;
+    wchar_t root[]{file[0], L':', L'\\', 0};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) return;
+    DWORD flags = GetFileAttributesW(file.c_str());
+    if (!(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)))
+        PlayerPreload(file);
+}
+
+static const COMDLG_FILTERSPEC kVideoFilters[] = {
+    {L"Videos", L"*.mp4;*.m4v;*.mov;*.wmv;*.mkv;*.webm;*.avi"}, {L"All files", L"*.*"}
+};
+
+static std::wstring ShellPath(IShellItem* item) {
+    PWSTR name = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) return {};
+    std::wstring path(name);
+    CoTaskMemFree(name);
+    return path;
+}
+
+class PickerEvents final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IFileDialogEvents> {
+public:
+    STDMETHODIMP OnSelectionChange(IFileDialog* dialog) override {
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (SUCCEEDED(dialog->GetCurrentSelection(&item))) {
+            auto path = ShellPath(item.Get());
+            if (PathMatchSpecW(path.c_str(), kVideoFilters[0].pszSpec)) {
+                PreloadLocalVideo(path);
+                return S_OK;
+            }
+        }
+        PlayerCancelPreload();
+        return S_OK;
+    }
+    STDMETHODIMP OnFolderChange(IFileDialog*) override { PlayerCancelPreload(); return S_OK; }
+    STDMETHODIMP OnFolderChanging(IFileDialog*, IShellItem*) override { return S_OK; }
+    STDMETHODIMP OnFileOk(IFileDialog*) override { return S_OK; }
+    STDMETHODIMP OnTypeChange(IFileDialog*) override { return S_OK; }
+    STDMETHODIMP OnShareViolation(IFileDialog*, IShellItem*, FDE_SHAREVIOLATION_RESPONSE* result) override {
+        *result = FDESVR_DEFAULT;
+        return S_OK;
+    }
+    STDMETHODIMP OnOverwrite(IFileDialog*, IShellItem*, FDE_OVERWRITE_RESPONSE* result) override {
+        *result = FDEOR_DEFAULT;
+        return S_OK;
+    }
+};
+
+static void PickVideos() {
+    if (g_picking) return;
+    using namespace Microsoft::WRL;
+    ComPtr<IFileOpenDialog> dialog;
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) ||
+        FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT | FOS_NOCHANGEDIR)) ||
+        FAILED(dialog->SetFileTypes(ARRAYSIZE(kVideoFilters), kVideoFilters))) {
+        MessageBoxW(PanelWindow(), L"Cannot open the file picker. You can drag videos here instead.", kName, MB_ICONWARNING);
+        return;
+    }
+    g_picking = true;
+    dialog->SetTitle(L"Add videos");
+    auto events = Make<PickerEvents>();
+    DWORD cookie = 0;
+    bool advised = g_video.empty() && events && SUCCEEDED(dialog->Advise(events.Get(), &cookie));
+    HRESULT hr = dialog->Show(PanelWindow() ? PanelWindow() : g_main);
+    if (advised) dialog->Unadvise(cookie);
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    if (SUCCEEDED(hr) && SUCCEEDED(dialog->GetResults(&items)) && SUCCEEDED(items->GetCount(&count))) {
+        std::vector<std::wstring> files;
+        for (DWORD i = 0; i < count; ++i) {
+            ComPtr<IShellItem> item;
+            if (FAILED(items->GetItemAt(i, &item))) continue;
+            auto path = ShellPath(item.Get());
+            if (!path.empty()) files.push_back(std::move(path));
+        }
+        AddVideos(files);
+    }
+    PlayerCancelPreload();
+    g_picking = false;
+}
+
+// Ukuran terkecil yang masih memenuhi monitor terbesar.
+static SIZE FitSize(SIZE v) {
+    double s = 0;
+    for (auto& m : GetMonitors())
+        s = std::max({s, double(m.right - m.left) / v.cx, double(m.bottom - m.top) / v.cy});
+    return {LONG(v.cx * s + 1) & ~1L, LONG(v.cy * s + 1) & ~1L};
+}
+
+static void CheckSize() {
+    SIZE v = PlayerVideoSize();
+    if (!v.cx || g_notice == Notice::Working) return;
+    SIZE f = FitSize(v);
+    Notice n = v.cx > f.cx * 1.2 ? Notice::Oversize : Notice::None;
+    if (n != g_notice) g_notice = n, PanelRefresh();
+}
+
+static void Optimize() {
+    SIZE v = PlayerVideoSize();
+    if (!v.cx || g_notice == Notice::Working) return;
+    SIZE f = FitSize(v);
+    std::wstring dir = g_ini.substr(0, g_ini.find_last_of(L'\\') + 1) + L"Library";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring name = g_video.substr(g_video.find_last_of(L'\\') + 1);
+    name = name.substr(0, name.find_last_of(L'.'));
+    std::wstring base = dir + L"\\" + name + L" (" + std::to_wstring(f.cy) + L"p)";
+    g_optDst = base + L".mp4";
+    for (int i = 2; GetFileAttributesW(g_optDst.c_str()) != INVALID_FILE_ATTRIBUTES; i++)
+        g_optDst = base + L" " + std::to_wstring(i) + L".mp4";
+    g_optSrc = g_video;
+    g_notice = Notice::Working;
+    g_progress = 0;
+    OptimizeStart(g_optSrc, g_optDst, f.cx, f.cy, g_main);
+    PanelRefresh();
+}
+
+static void OnOptimize(WPARAM w) {
+    if (w == OPT_DONE) {
+        g_notice = Notice::None;
+        for (auto& p : g_library)
+            if (SamePath(p, g_optSrc)) p = g_optDst;
+        if (SamePath(g_video, g_optSrc)) {
+            bool paused = g_userPaused;
+            Select(g_optDst);
+            g_userPaused = paused;
+            UpdatePause();
+        } else {
+            SaveSettings();
+            CheckSize();
+        }
+    } else if (w == OPT_FAILED) {
+        g_notice = Notice::Failed;
+    } else {
+        g_progress = int(w);
+    }
+    PanelRefresh();
+}
+
+static void ShowMenu() {
+    POINT p;
+    GetCursorPos(&p);
+    std::vector<MenuItem> items{{ID_OPEN, L"\xE8B9", L"Open Nocturne"}, {ID_ADD, L"\xE710", L"Add video"}};
+    if (!g_video.empty()) items.push_back({ID_PAUSE, g_userPaused ? L"\xE768" : L"\xE769", g_userPaused ? L"Play" : L"Pause"});
+    items.push_back({0, nullptr, nullptr});
+    items.push_back({ID_EXIT, L"\xE7E8", L"Quit"});
+    if (int id = PopupAt(p, g_video.empty() ? kName : TitleOf(g_video), items)) PostMessageW(g_main, WM_COMMAND, id, 0);
+}
+
+static void EnsureWallpaper() {
+    // Jendela ikut hancur kalau Explorer restart; tempel ulang begitu desktop siap.
+    if (!IsWindow(g_wall)) {
+        g_wall = CreateWallpaperWindow(g_inst);
+        if (g_wall) PlayerAttach(g_wall);
+    } else {
+        FitWallpaperWindow(g_wall);
+    }
+    if (PlayerDeviceLost()) {
+        PlayerShutdown();
+        if (PlayerInit(g_main)) {
+            PlayerAttach(g_wall);
+            OpenVideo();
+        }
+    }
+}
+
+static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == g_taskbarCreated && msg) {
+        AddTray();
+        EnsureWallpaper();
+        return 0;
+    }
+    if (msg == g_showMsg && msg) {
+        PanelShow();
+        return 0;
+    }
+    switch (msg) {
+    case WM_TIMER:
+        EnsureWallpaper();
+        UpdatePause();
+        return 0;
+    case WM_DISPLAYCHANGE:
+        EnsureWallpaper();
+        PlayerLayout();
+        return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_LOCK) g_locked = true;
+        if (w == WTS_SESSION_UNLOCK) g_locked = false;
+        UpdatePause();
+        return 0;
+    case WM_POWERBROADCAST:
+        if (w == PBT_POWERSETTINGCHANGE) {
+            auto* s = reinterpret_cast<POWERBROADCAST_SETTING*>(l);
+            if (s->PowerSetting == GUID_CONSOLE_DISPLAY_STATE) g_displayOff = s->Data[0] == 0;
+        }
+        UpdatePause();
+        return TRUE;
+    case WM_APP_OPTIMIZE:
+        OnOptimize(w);
+        return 0;
+    case WM_APP_MEDIA:
+        if (!PlayerOnEvent(w, l) && !PlayerDeviceLost())
+            Fail(L"This video can't be played. Try an H.264 MP4.");
+        else CheckSize();
+        return 0;
+    case WM_APP_TRAY:
+        if (l == WM_LBUTTONUP) PanelShow();
+        if (l == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case ID_OPEN: PanelShow(); break;
+        case ID_ADD: PickVideos(); break;
+        case ID_OPTIMIZE: Optimize(); break;
+        case ID_PAUSE: g_userPaused = !g_userPaused; UpdatePause(); PanelRefresh(); break;
+        case ID_BATTERY: g_batteryPause = !g_batteryPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
+        case ID_COVERED: g_coveredPause = !g_coveredPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
+        case ID_STARTUP: ToggleStartup(); PanelRefresh(); break;
+        case ID_EXIT: DestroyWindow(h); break;
+        default:
+            if (LOWORD(w) >= ID_REMOVE) RemoveVideo(LOWORD(w) - ID_REMOVE);
+            else if (LOWORD(w) >= ID_ITEM && size_t(LOWORD(w) - ID_ITEM) < g_library.size())
+                Select(std::wstring(g_library[LOWORD(w) - ID_ITEM]));
+        }
+        return 0;
+    case WM_DESTROY:
+        if (PanelWindow()) DestroyWindow(PanelWindow());
+        Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    HANDLE once = CreateMutexW(nullptr, TRUE, L"Local\\Nocturne.SingleInstance");
+    bool running = GetLastError() == ERROR_ALREADY_EXISTS;
+    g_showMsg = RegisterWindowMessageW(L"Nocturne.Show");
+    if (!once) return 1;
+    if (running) {  // sudah jalan: cukup buka jendela menunya
+        HWND other = FindWindowW(L"NocturneMain", nullptr);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(other, &pid);
+        AllowSetForegroundWindow(pid);
+        if (other) PostMessageW(other, g_showMsg, 0, 0);
+        return 0;
+    }
+    if (FAILED(OleInitialize(nullptr))) return 1;
+
+    g_inst = inst;
+    LoadSettings();
+    if (__argc < 2) ReplaceLatar();
+    // Nocturne.exe --background: tanpa jendela menu. Nocturne.exe "video.mp4": langsung pakai video itu.
+    bool background = __argc > 1 && !wcscmp(__wargv[1], L"--background");
+    if (__argc > 1 && !background) {
+        wchar_t full[32768];
+        if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) g_video = full;
+    }
+
+    if (!g_video.empty()) AddToLibrary(g_video);
+    SaveSettings();
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = MainProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"NocturneMain";
+    RegisterClassW(&wc);
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_main = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, kName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    if (!g_main) return 1;
+
+    if (!PlayerInit(g_main)) {
+        MessageBoxW(nullptr, L"Nocturne needs Direct3D 11 and Media Foundation to run.", kName, MB_ICONERROR);
+        return 1;
+    }
+    AddTray();
+    WTSRegisterSessionNotification(g_main, NOTIFY_FOR_THIS_SESSION);
+    HPOWERNOTIFY power = RegisterPowerSettingNotification(g_main, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    EnsureWallpaper();
+    OpenVideo();
+    UpdatePause();
+    SetCoalescableTimer(g_main, kTimer, 1000, nullptr, 250);
+    if (!background) PanelShow();
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (PanelWindow() && IsDialogMessageW(PanelWindow(), &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnregisterPowerSettingNotification(power);
+    OptimizeCancel();
+    PlayerShutdown();
+    if (IsWindow(g_wall)) DestroyWindow(g_wall);
+    RestoreDesktop();
+    OleUninitialize();
+    return 0;
+}
