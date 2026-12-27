@@ -31,13 +31,15 @@ Keep local videos, generated binaries, signing keys and settings out of pull req
 
 ## Publishing a release
 
-Push a new stable tag on the commit you want to ship. For example, to release version 1.0.1 from the current commit, run the following commands once.
+Every push to main checks all commits since the latest stable tag. The largest change determines one release for the entire batch. Use a Conventional Commit title for each commit or squash merge.
 
-~~~powershell
-git tag -a v1.0.1 -m "Nocturne v1.0.1"
-git push origin v1.0.1
-~~~
+| Example | Change from v1.1.0 |
+| --- | --- |
+| `fix: prevent playback stalls` or `perf(player): reduce startup time` | v1.1.1 |
+| `feat: add playlists` | v1.2.0 |
+| `feat!: replace the settings format` or a `BREAKING CHANGE:` footer | v2.0.0 |
+| `docs:`, `chore:` or other non-breaking types | No release |
 
-The [release workflow](.github/workflows/release.yml) accepts new `vMAJOR.MINOR.PATCH` tags. It builds the tagged source, checks both Windows version fields, and publishes the x64 installer, a SHA-256 file and generated notes. It uses the built-in GitHub token. Builds are unsigned until code signing is configured.
+The [release workflow](.github/workflows/release.yml) builds the Windows installer and verifies its version and checksum before creating the tag at the pushed commit and publishing the installer, SHA-256 file and generated notes. It uses the built-in GitHub token. Builds are unsigned until code signing is configured.
 
-Check **Actions â†’ Release Windows installer** for progress. If a build fails, rerun the failed job. Existing releases are never overwritten. Use a new version for fixes.
+For a manual release, push a new stable `vMAJOR.MINOR.PATCH` tag on main. Check **Actions → Release Windows installer** for progress. Existing releases are never overwritten.

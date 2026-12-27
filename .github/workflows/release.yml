@@ -2,6 +2,7 @@ name: Release Windows installer
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
@@ -9,27 +10,36 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-windows
   cancel-in-progress: false
 
 jobs:
+  version:
+    if: "!github.event.deleted && (github.ref == 'refs/heads/main' || github.event.created)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        run: python3 .github/release.py
+
   package:
-    if: github.event.created && !github.event.deleted
+    needs: version
+    if: needs.version.outputs.tag != ''
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
-      - name: Validate release version
+      - name: Set release version
         shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          if ($tag -cnotmatch '^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
-            throw 'Expected a stable tag such as v1.0.1'
-          }
-          $version = $tag.Substring(1)
-          foreach ($part in $version.Split('.')) {
-            if ([int]$part -gt 65535) { throw 'Windows version components cannot exceed 65535' }
-          }
-          "NOCTURNE_VERSION=$version" >> $env:GITHUB_ENV
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: '"NOCTURNE_VERSION=$($env:TAG.Substring(1))" >> $env:GITHUB_ENV'
 
       - uses: actions/checkout@v4
         with:
@@ -78,7 +88,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: package
+    needs: [version, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -89,17 +99,21 @@ jobs:
           name: windows-installer
       - name: Publish GitHub Release
         env:
+          tag: ${{ needs.version.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          target=(--verify-tag)
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            target=(--target "$GITHUB_SHA")
+          fi
           name="Nocturne-Setup-${tag#v}-x64.exe"
           sha256sum --check "$name.sha256"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists. Refusing to replace it."
             exit 1
           fi
-          gh release create "$tag" "$name" "$name.sha256" --verify-tag \
+          gh release create "$tag" "$name" "$name.sha256" "${target[@]}" \
             --title "Nocturne $tag" --generate-notes \
             --notes "Download **$name** for Windows 10 or 11 (x64). This build is unsigned. The SHA-256 checksum is included in the release assets."
