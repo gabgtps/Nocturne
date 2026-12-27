@@ -195,6 +195,7 @@ static void PlaceVideo(IDCompositionVisual* frame, IDCompositionVisual* video, c
     frame->SetClip(D2D_RECT_F{0, 0, mw, mh});
     video->SetTransform(transform);
     video->SetContent(out.content.Get());
+    frame->AddVisual(video, TRUE, nullptr);
     if (transform._31 > 0.5f || transform._32 > 0.5f) {
         if (!backdrop && SUCCEEDED(g_dcomp->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &backdrop))) {
             DWORD black = 0xff000000;
@@ -204,10 +205,9 @@ static void PlaceVideo(IDCompositionVisual* frame, IDCompositionVisual* video, c
         if (backdrop && SUCCEEDED(g_dcomp->CreateVisual(&bars))) {
             bars->SetContent(backdrop.Get());
             bars->SetTransform(D2D_MATRIX_3X2_F{mw, 0, 0, mh, 0, 0});
-            frame->AddVisual(bars.Get(), FALSE, nullptr);
+            frame->AddVisual(bars.Get(), FALSE, video);
         }
     }
-    frame->AddVisual(video, TRUE, nullptr);
 }
 
 // Swapchain yang sama dipasang di jendela menu, jadi preview hidup tidak butuh decode kedua.
@@ -224,11 +224,17 @@ static void BuildPreview() {
     if (FAILED(g_dcomp->CreateVisual(&root)) || FAILED(g_dcomp->CreateVisual(&v)) || FAILED(g_dcomp->CreateVisual(&over)))
         return;
     auto& preview = OutputFor(PreviewPath());
-    if (g_preload.empty() && preview.content && preview.size.cx) {
-        PlaceVideo(root.Get(), v.Get(), preview, float(g_pvSize.cx), float(g_pvSize.cy));
-    } else {
-        root->AddVisual(v.Get(), TRUE, nullptr);
+    // Compose at monitor resolution before scaling the whole desktop into the panel.
+    auto screen = PreviewDisplaySize();
+    if (g_preload.empty() && preview.content && screen.cx > 0 && screen.cy > 0) {
+        ComPtr<IDCompositionVisual> video;
+        if (FAILED(g_dcomp->CreateVisual(&video))) return;
+        PlaceVideo(v.Get(), video.Get(), preview, float(screen.cx), float(screen.cy));
+        float scale = std::min(float(g_pvSize.cx) / screen.cx, float(g_pvSize.cy) / screen.cy);
+        float x = (g_pvSize.cx - screen.cx * scale) / 2, y = (g_pvSize.cy - screen.cy * scale) / 2;
+        v->SetTransform(D2D_MATRIX_3X2_F{scale, 0, 0, scale, x, y});
     }
+    root->AddVisual(v.Get(), TRUE, nullptr);
     if (g_overlay) over->SetContent(g_overlay.Get());
     root->AddVisual(over.Get(), TRUE, v.Get());
     g_pvTarget->SetRoot(root.Get());

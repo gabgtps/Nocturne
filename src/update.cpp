@@ -6,6 +6,8 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <dwmapi.h>
+#include <commctrl.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -181,7 +183,74 @@ struct Prompt {
     const Release& release;
     bool installed;
     HBRUSH background;
+    int drag = 0, wheel = 0;
 };
+
+static LRESULT CALLBACK NotesScroll(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    auto& state = *reinterpret_cast<Prompt*>(data);
+    HWND edit = GetDlgItem(GetParent(h), 204), bar = GetDlgItem(GetParent(h), 208);
+    if (msg == WM_MOUSEWHEEL) {
+        state.wheel += GET_WHEEL_DELTA_WPARAM(w);
+        int steps = state.wheel / WHEEL_DELTA;
+        state.wheel %= WHEEL_DELTA;
+        if (steps) SendMessageW(edit, EM_LINESCROLL, 0, -3 * steps);
+        return 0;
+    }
+    if (h == edit) {
+        LRESULT result = DefSubclassProc(h, msg, w, l);
+        if (msg == WM_PAINT || msg == EM_LINESCROLL) InvalidateRect(bar, nullptr, FALSE);
+        return result;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg != WM_PAINT && msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP && msg != WM_MOUSEMOVE)
+        return DefSubclassProc(h, msg, w, l);
+    if (msg == WM_LBUTTONUP) {
+        if (GetCapture() == h) ReleaseCapture();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE && GetCapture() != h) return 0;
+    RECT area{}, rc{};
+    GetClientRect(h, &rc);
+    SendMessageW(edit, EM_GETRECT, 0, LPARAM(&area));
+    HDC dc = GetDC(edit);
+    auto old = SelectObject(dc, HFONT(SendMessageW(edit, WM_GETFONT, 0, 0)));
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+    int lines = int(SendMessageW(edit, EM_GETLINECOUNT, 0, 0));
+    int page = std::max(1L, (area.bottom - area.top) / std::max(1L, tm.tmHeight));
+    int first = int(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0));
+    int range = std::max(1, lines - page);
+    int thumb = std::max(int(rc.right), MulDiv(rc.bottom, page, lines));
+    int travel = std::max(1, int(rc.bottom) - thumb);
+    int top = MulDiv(first, travel, range);
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        auto paint = BeginPaint(h, &ps);
+        FillRect(paint, &rc, state.background);
+        if (lines > page) {
+            int width = MulDiv(4, GetDpiForWindow(h), 96);
+            int x = (rc.right - width) / 2;
+            SelectObject(paint, GetStockObject(NULL_PEN));
+            SelectObject(paint, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(paint, GetCapture() == h ? RGB(248,193,143) : RGB(100,116,138));
+            RoundRect(paint, x, top, x + width, top + thumb, width, width);
+        }
+        EndPaint(h, &ps);
+    } else if (lines > page) {
+        int y = short(HIWORD(l));
+        if (msg == WM_LBUTTONDOWN) {
+            SetFocus(edit);
+            SetCapture(h);
+            state.drag = y >= top && y < top + thumb ? y - top : thumb / 2;
+        }
+        int target = MulDiv(std::clamp(y - state.drag, 0, travel), range, travel);
+        SendMessageW(edit, EM_LINESCROLL, 0, target - first);
+    }
+    return 0;
+}
 
 INT_PTR CALLBACK UpdateDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     auto state = reinterpret_cast<Prompt*>(GetWindowLongPtrW(h, DWLP_USER));
@@ -198,6 +267,8 @@ INT_PTR CALLBACK UpdateDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
         swprintf_s(detail, L"Current v" NOCTURNE_VERSION "    /    %.1f MB    /    Windows x64", r.size / 1000000.0);
         SetDlgItemTextW(h, 202, detail);
         SetDlgItemTextW(h, 204, r.notes.c_str());
+        for (int id : {204, 208}) SetWindowSubclass(GetDlgItem(h, id), NotesScroll, 1, DWORD_PTR(state));
+        ShowWindow(GetDlgItem(h, 208), SW_SHOWNA);
         SetDlgItemTextW(h, 206, state->installed ?
             L"The installer is unsigned. Windows may ask for confirmation. Nocturne will close, update and reopen." :
             L"The installer is unsigned. Windows may ask for confirmation. Nocturne will close and open Setup.");
@@ -351,15 +422,20 @@ void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
         if (!job->ok) {
             MessageBoxW(owner, L"Download or SHA-256 verification failed. No installer was started.", L"Nocturne", MB_ICONERROR);
         } else {
+            label = L"Download verified";
+            PanelRefresh();
             auto folder = InstalledFolder();
             Prompt prompt{job->release, !folder.empty(), CreateSolidBrush(RGB(18,25,37))};
             auto choice = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), owner, UpdateDialog, LPARAM(&prompt));
             DeleteObject(prompt.background);
             if (choice == IDOK) {
+                label = L"Opening setup...";
+                PanelRefresh();
                 if (Launch(*job, folder)) PostMessageW(GetMainWindow(), WM_COMMAND, ID_EXIT, 0);
                 else MessageBoxW(owner, L"Setup was blocked or cancelled. Nocturne will stay open.", L"Nocturne", MB_ICONWARNING);
             } else if (choice == -1) MessageBoxW(owner, L"Unable to open the update dialog.", L"Nocturne", MB_ICONERROR);
         }
+        label = L"Download " + available.tag;
     } else if (!job->ok) {
         nextCheck = now + 3600;
         label = available.tag.empty() ? L"Check failed - retry" : L"Download " + available.tag;

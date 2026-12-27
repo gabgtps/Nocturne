@@ -53,6 +53,7 @@ struct Display {
 std::vector<Display> EnumerateDisplays();
 const std::vector<Display>& Displays();
 const std::wstring& PreviewPath();
+SIZE PreviewDisplaySize();
 Fit WallpaperFit();
 int FrameLimit();
 std::wstring DisplayLabel(int id);

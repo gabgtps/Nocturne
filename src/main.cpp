@@ -24,6 +24,11 @@ static constexpr int limits[]{0, 24, 30, 60};
 
 const std::vector<Display>& Displays() { return g_displays; }
 const std::wstring& PreviewPath() { return g_screen ? g_displays[g_screen - 1].path : g_video; }
+SIZE PreviewDisplaySize() {
+    if (g_displays.empty()) return {};
+    const auto& r = g_displays[g_screen ? g_screen - 1 : 0].bounds;
+    return {r.right - r.left, r.bottom - r.top};
+}
 Fit WallpaperFit() { return g_fit; }
 int FrameLimit() { return g_fps; }
 
