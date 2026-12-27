@@ -114,6 +114,16 @@ jobs:
             echo "::error::Release $tag already exists. Refusing to replace it."
             exit 1
           fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          echo "Download **$name** for Windows 10 or 11 (x64). This build is unsigned. The SHA-256 checksum is included in the release assets." > "$notes"
+          previous=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' || echo "::warning::Could not read previous release" >&2)
+          if [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            changes=$(gh api "repos/$GH_REPO/compare/$previous...$GITHUB_SHA" \
+              --jq '.commits[].commit.message | split("\n")[0] | select(test("^(fix|feat|perf)(\\([^)]+\\))?!?: ")) | sub("^[^:]+: "; "- ")' || echo "::warning::Could not load changes" >&2)
+            if [[ -n "$changes" ]]; then
+              printf "\n## Changes\n%s\n" "$changes" >> "$notes"
+            fi
+          fi
           gh release create "$tag" "$name" "$name.sha256" "${target[@]}" \
             --title "Nocturne $tag" --generate-notes \
-            --notes "Download **$name** for Windows 10 or 11 (x64). This build is unsigned. The SHA-256 checksum is included in the release assets."
+            --notes-file "$notes"

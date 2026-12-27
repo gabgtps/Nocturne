@@ -44,6 +44,7 @@ Name: "{userdesktop}\Nocturne"; Filename: "{app}\Nocturne.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\Nocturne.exe"; Description: "{cm:LaunchProgram,Nocturne}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Nocturne.exe"; Flags: nowait skipifnotsilent; Check: IsAppUpdate
 
 [Code]
 const
@@ -54,6 +55,24 @@ var
   LeftEdge, ContentWidth: Integer;
   Artwork: TBitmap;
   DefaultTop, DefaultNext, DefaultCancel, DefaultW, DefaultH, DefaultOuterHeight: Integer;
+
+function IsAppUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:NOCTURNEUPDATE|0}') = '1');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Attempt: Integer;
+begin
+  Result := '';
+  if not IsAppUpdate() then Exit;
+  for Attempt := 1 to 100 do begin
+    if not CheckForMutexes('Local\Nocturne.SingleInstance') then Exit;
+    Sleep(100);
+  end;
+  Result := 'Nocturne is still running. Close it and try the update again.';
+end;
 
 function BitBlt(Dest, X, Y, W, H, Src, SX, SY, Rop: Integer): Boolean;
   external 'BitBlt@gdi32.dll stdcall';

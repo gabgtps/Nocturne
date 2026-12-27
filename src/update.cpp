@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
+#include <dwmapi.h>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -40,7 +41,25 @@ bool ParseVersion(const std::wstring& text, Version& result) {
 struct Release {
     std::wstring tag, path, digest;
     size_t size = 0;
+    std::wstring notes;
 };
+
+std::wstring Notes(const std::wstring& body) {
+    std::wstring notes;
+    for (size_t i = 0; i < body.size() && notes.size() < 4096;) {
+        auto end = body.find(L'\n', i);
+        auto line = body.substr(i, end - i);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty() && line.front() != L'#' && !line.starts_with(L"Download **") &&
+            !line.starts_with(L"**Full Changelog**")) {
+            if (!notes.empty()) notes += L"\r\n";
+            notes += line.substr(0, 512);
+        }
+        if (end == std::wstring::npos) break;
+        i = end + 1;
+    }
+    return notes.empty() ? L"See the full changelog on GitHub." : notes;
+}
 
 bool ReadRelease(const std::string& json, Release& release) {
     using namespace winrt::Windows::Data::Json;
@@ -63,7 +82,7 @@ bool ReadRelease(const std::string& json, Release& release) {
             size < 1 || size > kMaxSize || size_t(size) != size ||
             digest.size() != 71 || digest.compare(0, 7, L"sha256:") ||
             digest.find_first_not_of(L"0123456789abcdef", 7) != std::wstring::npos) return false;
-        release = {tag, path, digest.substr(7), size_t(size)};
+        release = {tag, path, digest.substr(7), size_t(size), Notes(std::wstring(obj.GetNamedString(L"body", L"")))};
         return true;
     }
     return false;
@@ -139,24 +158,138 @@ void Run(std::shared_ptr<Job> job) {
     job->done = true;
 }
 
-// Keep Windows attachment security checks enabled for downloaded installers.
-bool Launch(const Job& job) {
-    wchar_t temp[MAX_PATH]{}, id[40]{};
+std::wstring UpdateFolder() {
+    PWSTR dir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &dir))) return {};
+    std::wstring path(dir);
+    CoTaskMemFree(dir);
+    return path + L"\\Nocturne\\Updates\\";
+}
+
+std::wstring InstalledFolder() {
+    wchar_t path[MAX_PATH]{}, exe[MAX_PATH]{};
+    DWORD bytes = sizeof(path);
+    constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{32F95FBE-9046-40EF-83C0-D32B22588D94}_is1";
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"InstallLocation", RRF_RT_REG_SZ, nullptr, path, &bytes) ||
+        !*path || !GetModuleFileNameW(nullptr, exe, MAX_PATH)) return {};
+    std::wstring folder(path);
+    if (folder.back() == L'\\') folder.pop_back();
+    return !_wcsicmp(exe, (folder + L"\\Nocturne.exe").c_str()) ? folder : L"";
+}
+
+struct Prompt {
+    const Release& release;
+    bool installed;
+    HBRUSH background;
+};
+
+INT_PTR CALLBACK UpdateDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    auto state = reinterpret_cast<Prompt*>(GetWindowLongPtrW(h, DWLP_USER));
+    constexpr COLORREF night = RGB(18,25,37), lamp = RGB(248,193,143), text = RGB(247,245,241);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        state = reinterpret_cast<Prompt*>(l);
+        SetWindowLongPtrW(h, DWLP_USER, l);
+        BOOL dark = TRUE;
+        DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
+        const auto& r = state->release;
+        SetDlgItemTextW(h, 201, (L"Nocturne " + r.tag).c_str());
+        wchar_t detail[128];
+        swprintf_s(detail, L"Current v" NOCTURNE_VERSION "    /    %.1f MB    /    Windows x64", r.size / 1000000.0);
+        SetDlgItemTextW(h, 202, detail);
+        SetDlgItemTextW(h, 204, r.notes.c_str());
+        SetDlgItemTextW(h, 206, state->installed ?
+            L"The installer is unsigned. Windows may ask for confirmation. Nocturne will close, update and reopen." :
+            L"The installer is unsigned. Windows may ask for confirmation. Nocturne will close and open Setup.");
+        if (!state->installed) SetDlgItemTextW(h, IDOK, L"Open setup");
+        SendMessageW(h, DM_SETDEFID, IDCANCEL, 0);
+        SetFocus(GetDlgItem(h, IDCANCEL));
+        return FALSE;
+    }
+    case WM_CTLCOLORDLG:
+        return state ? INT_PTR(state->background) : FALSE;
+    case WM_CTLCOLORSTATIC: {
+        if (!state) return FALSE;
+        auto dc = HDC(w);
+        int id = GetDlgCtrlID(HWND(l));
+        SetBkColor(dc, night);
+        SetTextColor(dc, id == 201 || id == 205 ? lamp : id == 202 || id == 206 ? RGB(190,202,221) : text);
+        return INT_PTR(state->background);
+    }
+    case WM_DRAWITEM: {
+        auto d = reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        bool install = d->CtlID == IDOK;
+        SetDCBrushColor(d->hDC, install ? lamp : RGB(49,62,84));
+        FillRect(d->hDC, &d->rcItem, HBRUSH(GetStockObject(DC_BRUSH)));
+        SetBkMode(d->hDC, TRANSPARENT);
+        SetTextColor(d->hDC, install ? night : text);
+        wchar_t caption[64]{};
+        GetWindowTextW(d->hwndItem, caption, 64);
+        DrawTextW(d->hDC, caption, -1, &d->rcItem, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        if (d->itemState & ODS_FOCUS) DrawFocusRect(d->hDC, &d->rcItem);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(w) == 207) {
+            auto url = L"https://github.com/gabgtps/Nocturne/releases/tag/" + state->release.tag;
+            ShellExecuteW(h, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return TRUE;
+        }
+        if (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) {
+            EndDialog(h, LOWORD(w));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// Keep Windows attachment checks, including the publisher warning, in both modes.
+bool Launch(const Job& job, const std::wstring& folder) {
+    auto dir = UpdateFolder();
+    if (dir.empty()) return false;
+    int result = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    if (result != ERROR_SUCCESS && result != ERROR_ALREADY_EXISTS) return false;
+    auto path = dir + job.release.path.substr(job.release.path.find_last_of(L'/') + 1);
+    // Stage in the same folder so a cancelled update can be retried atomically.
     GUID guid{};
-    DWORD len = GetTempPathW(MAX_PATH, temp);
-    if (!len || len >= MAX_PATH || FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, id, 40)) return false;
-    auto path = std::wstring(temp) + L"Nocturne-" + id + L".exe";
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    wchar_t unique[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, unique, 40)) return false;
+    auto staging = dir + unique + L".part";
+    HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     bool ok = WriteFile(file, job.data.data(), DWORD(job.data.size()), &written, nullptr) && written == job.data.size();
     CloseHandle(file);
+    if (!ok || !MoveFileExW(staging.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(staging.c_str());
+        return false;
+    }
     winrt::com_ptr<IAttachmentExecute> attachment;
     auto url = L"https://github.com" + job.release.path;
-    if (ok && SUCCEEDED(CoCreateInstance(CLSID_AttachmentServices, nullptr, CLSCTX_INPROC_SERVER,
+    auto args = folder.empty() ? std::wstring{} :
+        L"/VERYSILENT /NORESTART /NOCTURNEUPDATE=1 /DIR=\"" + folder + L"\"";
+    if (SUCCEEDED(CoCreateInstance(CLSID_AttachmentServices, nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(attachment.put()))) && SUCCEEDED(attachment->SetLocalPath(path.c_str())) &&
-        SUCCEEDED(attachment->SetSource(url.c_str())) && SUCCEEDED(attachment->Save()) &&
-        INT_PTR(ShellExecuteW(PanelWindow(), L"open", path.c_str(), nullptr, temp, SW_SHOWNORMAL)) > 32) return true;
+        SUCCEEDED(attachment->SetSource(url.c_str())) && SUCCEEDED(attachment->Save())) {
+        // Hold the verified file read-only through the Windows publisher prompt.
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            BYTE chunk[32768];
+            size_t pos = 0;
+            DWORD count = 0;
+            while ((ok = !!ReadFile(file, chunk, sizeof(chunk), &count, nullptr)) && count) {
+                if (count > job.data.size() - pos || memcmp(job.data.data() + pos, chunk, count)) {
+                    ok = false;
+                    break;
+                }
+                pos += count;
+            }
+            bool started = ok && pos == job.data.size() &&
+                INT_PTR(ShellExecuteW(PanelWindow(), L"open", path.c_str(), args.c_str(), dir.c_str(), SW_SHOWNORMAL)) > 32;
+            CloseHandle(file);
+            if (started) return true;
+        }
+    }
     DeleteFileW(path.c_str());
     return false;
 }
@@ -200,22 +333,32 @@ void CheckUpdate() {
 
 void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
     auto now = time(nullptr);
+    static int cleanup = 5;
+    if (cleanup > 0 && --cleanup == 0) {
+        auto dir = UpdateFolder();
+        if (!dir.empty()) DeleteFileW((dir + L"Nocturne-Setup-" NOCTURNE_VERSION "-x64.exe").c_str());
+    }
     if (!pending) {
         if (automatic && now >= nextCheck) Start(false, false);
         return;
     }
     if (!pending->done) return;
-    auto job = std::move(pending);
+    auto job = pending;
+    job->done = false; // Modal dialogs pump WM_TIMER. Keep this job reserved until they close.
     auto owner = PanelWindow() ? PanelWindow() : GetMainWindow();
     if (job->download) {
         label = L"Download " + available.tag;
         if (!job->ok) {
             MessageBoxW(owner, L"Download or SHA-256 verification failed. No installer was started.", L"Nocturne", MB_ICONERROR);
-        } else if (MessageBoxW(owner, (L"Install Nocturne " + available.tag +
-            L" from GitHub Releases?\n\nSHA-256 verified. The installer is unsigned. Nocturne will close when setup opens.").c_str(),
-            L"Nocturne update", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES) {
-            if (Launch(*job)) PostMessageW(GetMainWindow(), WM_COMMAND, ID_EXIT, 0);
-            else MessageBoxW(owner, L"Setup was blocked or cancelled.", L"Nocturne", MB_ICONWARNING);
+        } else {
+            auto folder = InstalledFolder();
+            Prompt prompt{job->release, !folder.empty(), CreateSolidBrush(RGB(18,25,37))};
+            auto choice = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), owner, UpdateDialog, LPARAM(&prompt));
+            DeleteObject(prompt.background);
+            if (choice == IDOK) {
+                if (Launch(*job, folder)) PostMessageW(GetMainWindow(), WM_COMMAND, ID_EXIT, 0);
+                else MessageBoxW(owner, L"Setup was blocked or cancelled. Nocturne will stay open.", L"Nocturne", MB_ICONWARNING);
+            } else if (choice == -1) MessageBoxW(owner, L"Unable to open the update dialog.", L"Nocturne", MB_ICONERROR);
         }
     } else if (!job->ok) {
         nextCheck = now + 3600;
@@ -233,5 +376,6 @@ void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
             Shell_NotifyIconW(NIM_MODIFY, &tray);
         }
     }
+    pending.reset();
     PanelRefresh();
 }

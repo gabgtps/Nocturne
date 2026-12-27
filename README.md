@@ -58,7 +58,7 @@ If Nocturne is already running, launching it again brings up the existing panel.
 
 Nocturne checks [GitHub Releases](https://github.com/gabgtps/Nocturne/releases) in the background once a day by default. Turn off **Check daily for updates** in Settings to use manual checks only. Checks send the app version in the user agent, without video paths or settings.
 
-When a newer stable release is available, select **Download** in Settings. Nocturne checks the installer size and SHA-256 against GitHub's release metadata and asks before opening Setup. This verifies the download, not the publisher. Portable users can update manually to keep their current folder.
+When a newer stable release is available, select **Download** in Settings. Nocturne verifies the size and SHA-256 against GitHub's release metadata and shows the release notes before asking to install. **Install and reopen** stores the original installer in `%LOCALAPPDATA%\Nocturne\Updates` and runs Setup without its wizard for registered installations. Windows may still ask for confirmation. The checksum verifies file integrity. Publisher verification requires a digital signature. Portable copies open the normal Setup wizard.
 
 ## Storage and privacy
 

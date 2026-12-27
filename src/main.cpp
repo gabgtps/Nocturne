@@ -503,7 +503,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w != kTimer) return 0;
         EnsureWallpaper();
-        UpdateTick(g_ini, g_tray);
+        if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
         return 0;
     case WM_APP_FRAME:
