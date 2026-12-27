@@ -312,15 +312,15 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     int id = GetDlgCtrlID(h);
     wchar_t label[MAX_PATH];
     GetWindowTextW(h, label, MAX_PATH);
-    bool toggle = id == ID_COVERED || id == ID_BATTERY || id == ID_STARTUP;
-    bool on = id == ID_COVERED ? st.pauseCovered : id == ID_BATTERY ? st.pauseBattery : st.startup;
+    bool toggle = id == ID_COVERED || id == ID_BATTERY || id == ID_STARTUP || id == ID_AUTOUPDATE;
+    bool on = id == ID_COVERED ? st.pauseCovered : id == ID_BATTERY ? st.pauseBattery : id == ID_AUTOUPDATE ? AutoUpdates() : st.startup;
     bool frame = id == ID_GEAR || id == ID_MIN || id == ID_CLOSE;
     bool down = (SendMessageW(h, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0, hot = g_hot == h || down;
     const std::wstring* path = id >= ID_ITEM && size_t(id - ID_ITEM) < st.library.size() ? &st.library[id - ID_ITEM] : nullptr;
     Gdiplus::RectF r = F(rc);
     float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
     float rad = float(S(path || id == ID_ADD ? 8 : 6));
-    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT) rad = r.Height / 2;
+    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE) rad = r.Height / 2;
 
     if (path) {
         if (rc.right < 0 || rc.left >= S(kW)) return;
@@ -451,13 +451,11 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
         g.FillRectangle(&b, F(Box(kW - kSheet, 0, kSheet, kH)));
         int ax = kW - kSheet + 28;
         Text(g, L"Settings", Box(ax, 70, 240, 54), *g_fTitle, C(kText));
-        Text(g, L"About", Box(ax, 312, 240, 28), *g_fHead, C(kText));
-        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 344, 280, 20), *g_fSmall, C(kText));
-        Text(g, L"Your videos and settings stay on this PC.", Box(ax, 370, 290, 20), *g_fSmall, C(kMuted));
-        Text(g, L"No account, no ads, no data collected.", Box(ax, 390, 290, 20), *g_fSmall, C(kMuted));
+        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 352, 280, 26), *g_fHead, C(kText));
+        Text(g, L"Updates from GitHub Releases", Box(ax, 378, 280, 20), *g_fSmall, C(kMuted));
         Text(g, L"Closing this window keeps", Box(ax, kH - 78, 190, 20), *g_fSmall, C(kMuted));
         Text(g, L"your wallpaper on.", Box(ax, kH - 58, 190, 20), *g_fSmall, C(kMuted));
-        for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
+        for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
         g.ResetTransform();
     }
     for (int id : {ID_GEAR, ID_MIN, ID_CLOSE}) PaintButton(g, GetDlgItem(g_panel, id), st);
@@ -627,6 +625,8 @@ static void Layout() {
     Place(ID_COVERED, sx, 146, sw, 44);
     Place(ID_BATTERY, sx, 194, sw, 44);
     Place(ID_STARTUP, sx, 242, sw, 44);
+    Place(ID_AUTOUPDATE, sx, 290, sw, 44);
+    Place(ID_UPDATE, kW - kSheet + 28, 405, kSheet - 56, 36);
     Place(ID_EXIT, kW - 28 - 76, kH - 75, 76, 34);
     PlaceTitle();
     PlaceTiles();
@@ -707,7 +707,7 @@ static void ShowSheet(bool show) {
     } else {
         g_slide = show ? 1.0f : 0.0f;
     }
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
+    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
     SetWindowPos(g_strip, nullptr, 0, 0, StripWidth(), S(kTileH + 2 * kRing), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     PlaceTiles();
     PlaceTitle();
@@ -1062,6 +1062,7 @@ void PanelRefresh() {
         if (i < int(g_shown.size())) g_scroll = std::clamp(g_scroll, std::max(0, right - StripWidth()), left);
         PlaceTiles();
     }
+    SetDlgItemTextW(g_panel, ID_UPDATE, UpdateLabel());
     SetDlgItemTextW(g_panel, ID_PAUSE, st.userPaused ? L"Play" : L"Pause");
     ShowWindow(GetDlgItem(g_panel, ID_PAUSE), st.video.empty() || g_sheet ? SW_HIDE : SW_SHOWNA);
     SetDlgItemTextW(g_panel, ID_OPTIMIZE, st.notice == Notice::Failed ? L"Try again" : L"Make lighter");
@@ -1122,6 +1123,8 @@ void PanelShow() {
     AddButton(g_panel, ID_COVERED, L"Pause when apps cover the screen");
     AddButton(g_panel, ID_BATTERY, L"Pause on battery");
     AddButton(g_panel, ID_STARTUP, L"Start with Windows");
+    AddButton(g_panel, ID_AUTOUPDATE, L"Check daily for updates");
+    AddButton(g_panel, ID_UPDATE, UpdateLabel());
     AddButton(g_panel, ID_EXIT, L"Quit");
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_panel, HMENU(INT_PTR(ID_EDIT)), inst, nullptr);
     SendMessageW(edit, EM_SETLIMITTEXT, 60, 0);
@@ -1130,7 +1133,7 @@ void PanelShow() {
     AddButton(g_panel, ID_GEAR, L"Settings");
     AddButton(g_panel, ID_MIN, L"Minimize");
     AddButton(g_panel, ID_CLOSE, L"Close");
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
+    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
     FitWindow();
     PanelRefresh();
 

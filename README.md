@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/frames.svg" width="64" alt=""></p>
 <h1 align="center">Nocturne</h1>
 <p align="center">Turn local videos into live wallpapers on Windows.</p>
-<p align="center"><strong>Windows 10 &amp; 11 · x64 · C++17 · MIT</strong></p>
+<p align="center"><strong>Windows 10 &amp; 11 · x64 · C++20 · MIT</strong></p>
 
 <p align="center"><img src="assets/twilight.png" width="640" alt="Nocturne’s default artwork showing the Tokyo skyline at dusk"></p>
 
@@ -50,6 +50,12 @@ The installer is written to `dist/`. It installs per user and offers an optional
 | `Nocturne.exe "D:\Videos\night.mp4"` | Open a local video on startup |
 
 If Nocturne is already running, launching it again brings up the existing panel.
+
+## Updates
+
+Nocturne checks [GitHub Releases](https://github.com/gabgtps/Nocturne/releases) in the background once a day by default. Turn off **Check daily for updates** in Settings to use manual checks only. Checks send the app version in the user agent, without video paths or settings.
+
+When a newer stable release is available, select **Download** in Settings. Nocturne checks the installer size and SHA-256 against GitHub's release metadata and asks before opening Setup. This verifies the download, not the publisher. Portable users can update manually to keep their current folder.
 
 ## Storage and privacy
 

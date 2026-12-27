@@ -7,6 +7,7 @@ Build from the repository root using the [README](README.md). Keep each pull req
 | File | Responsibility |
 | --- | --- |
 | `src/main.cpp` | Application lifecycle, tray menu, file picker and preferences |
+| `src/update.cpp` | GitHub release checks and installer verification |
 | `src/panel.cpp` | Win32 panel, menus, thumbnails and drag-and-drop |
 | `src/player.cpp` | Media Foundation playback, Direct3D and DirectComposition |
 | `src/startup.h` | Temporary startup decoder for compatible local videos |

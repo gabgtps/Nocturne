@@ -3,6 +3,7 @@
 #define _UNICODE
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 
@@ -11,7 +12,7 @@ constexpr UINT WM_APP_MEDIA = WM_APP + 2;     // wParam: event, lParam: generasi
 constexpr UINT WM_APP_OPTIMIZE = WM_APP + 3;  // wParam: persen, OPT_DONE, atau OPT_FAILED
 enum { OPT_DONE = 1000, OPT_FAILED };
 
-enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE };
+enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE };
 enum { ID_ITEM = 1000, ID_REMOVE = 5000 };  // + indeks koleksi
 
 // main.cpp
@@ -68,3 +69,11 @@ void PlayerShutdown();
 // transcode.cpp
 void OptimizeStart(const std::wstring& src, const std::wstring& dst, UINT w, UINT h, HWND notify);
 void OptimizeCancel();
+
+// update.cpp
+bool AutoUpdates();
+const wchar_t* UpdateLabel();
+void InitUpdates(const std::wstring& ini);
+void ToggleUpdates(const std::wstring& ini);
+void CheckUpdate();
+void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray);

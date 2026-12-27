@@ -396,7 +396,9 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     switch (msg) {
     case WM_TIMER:
+        if (w != kTimer) return 0;
         EnsureWallpaper();
+        UpdateTick(g_ini, g_tray);
         UpdatePause();
         return 0;
     case WM_DISPLAYCHANGE:
@@ -435,6 +437,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case ID_PAUSE: g_userPaused = !g_userPaused; UpdatePause(); PanelRefresh(); break;
         case ID_BATTERY: g_batteryPause = !g_batteryPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
         case ID_COVERED: g_coveredPause = !g_coveredPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
+        case ID_AUTOUPDATE: ToggleUpdates(g_ini); break;
+        case ID_UPDATE: CheckUpdate(); break;
         case ID_STARTUP: ToggleStartup(); PanelRefresh(); break;
         case ID_EXIT: DestroyWindow(h); break;
         default:
@@ -469,6 +473,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     g_inst = inst;
     LoadSettings();
+    InitUpdates(g_ini);
     if (__argc < 2) ReplaceLatar();
     // Nocturne.exe --background: tanpa jendela menu. Nocturne.exe "video.mp4": langsung pakai video itu.
     bool background = __argc > 1 && !wcscmp(__wargv[1], L"--background");
