@@ -1,4 +1,5 @@
 #include "app.h"
+#include "playlist.h"
 #include <algorithm>
 #include <shobjidl.h>
 #include <wrl.h>
@@ -39,6 +40,8 @@ static bool g_paused;
 static const wchar_t* g_status = L"";
 static const wchar_t* g_error;
 static std::vector<std::wstring> g_library, g_titles;  // g_titles sejajar dengan g_library
+static Playlist rotation;
+static std::wstring rotationDisplay; // Empty means all displays.
 static Notice g_notice;
 static int g_progress;
 static std::wstring g_optSrc, g_optDst;
@@ -87,6 +90,22 @@ static void LoadSettings() {
             g_library.push_back(eq + 1);
             g_titles.push_back(t);
         }
+    rotation.enabled = GetPrivateProfileIntW(L"Playlist", L"Auto", 0, g_ini.c_str()) != 0;
+    rotation.shuffle = GetPrivateProfileIntW(L"Playlist", L"Shuffle", 0, g_ini.c_str()) != 0;
+    int minutes = GetPrivateProfileIntW(L"Playlist", L"Minutes", 5, g_ini.c_str());
+    for (int m : Playlist::intervals)
+        if (minutes == m) rotation.minutes = m;
+    GetPrivateProfileStringW(L"Playlist", L"Display", L"", sec.data(), DWORD(sec.size()), g_ini.c_str());
+    rotationDisplay = sec.data();
+    GetPrivateProfileStringW(L"Playlist", L"Items", L"", sec.data(), DWORD(sec.size()), g_ini.c_str());
+    for (wchar_t* item = sec.data(); *item;) {
+        wchar_t* end;
+        auto i = wcstoul(item, &end, 10);
+        if (end == item || (*end && *end != L',')) break;
+        if (i < g_library.size() && !rotation.contains(i)) rotation.picks.push_back(i);
+        item = *end ? end + 1 : end;
+    }
+    rotation.reset(g_library.size());
     for (auto& t : g_titles)
         if (t.empty()) t = NewTitle();
     UINT fit = GetPrivateProfileIntW(kName, L"fit", 0, g_ini.c_str());
@@ -116,12 +135,29 @@ static void RefreshDisplays() {
         [](const Display& d) { return !SamePath(d.path, g_video); })) g_screen = 1;
 }
 
-static void SaveSettings() {
+static void SavePlaylist() {
+    std::wstring items;
+    for (auto i : rotation.picks) {
+        if (!items.empty()) items += L",";
+        items += std::to_wstring(i);
+    }
+    WritePrivateProfileStringW(L"Playlist", L"Items", items.c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(L"Playlist", L"Display", rotationDisplay.c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(L"Playlist", L"Auto", rotation.enabled ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(L"Playlist", L"Shuffle", rotation.shuffle ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(L"Playlist", L"Minutes", std::to_wstring(rotation.minutes).c_str(), g_ini.c_str());
+}
+
+static void SaveCurrent() {
     for (auto& d : g_displays)
         WritePrivateProfileStringW(L"Displays", d.key.c_str(), d.path.c_str(), g_ini.c_str());
+    WritePrivateProfileStringW(kName, L"video", g_video.c_str(), g_ini.c_str());
+}
+
+static void SaveSettings() {
+    SaveCurrent();
     WritePrivateProfileStringW(kName, L"fit", std::to_wstring(int(g_fit)).c_str(), g_ini.c_str());
     WritePrivateProfileStringW(kName, L"fps", std::to_wstring(g_fps).c_str(), g_ini.c_str());
-    WritePrivateProfileStringW(kName, L"video", g_video.c_str(), g_ini.c_str());
     WritePrivateProfileStringW(kName, L"pauseOnBattery", g_batteryPause ? L"1" : L"0", g_ini.c_str());
     WritePrivateProfileStringW(kName, L"pauseWhenCovered", g_coveredPause ? L"1" : L"0", g_ini.c_str());
     auto save = [](const wchar_t* name, const std::vector<std::wstring>& list) {
@@ -217,25 +253,111 @@ AppState GetAppState() {
             g_coveredPause, StartupEnabled(), g_screen > 1 && g_notice != Notice::Working ? Notice::None : g_notice, g_progress};
 }
 
-static void Select(const std::wstring& path) {
+static void ApplyVideo(const std::wstring& path, size_t target, bool automatic) {
     bool first = g_video.empty();
-    if (!g_screen || first)
+    if (!target || first)
         WritePrivateProfileStringW(L"Displays", nullptr, nullptr, g_ini.c_str());
     for (size_t i = 0; i < g_displays.size(); ++i)
-        if (!g_screen || first || g_screen == i + 1) g_displays[i].path = path;
-    g_userPaused = false;
+        if (!target || first || target == i + 1) g_displays[i].path = path;
+    if (!automatic) g_userPaused = false;
     g_error = nullptr;
-    if (g_screen <= 1 || first) {
+    if (target <= 1 || first) {
         g_video = path;
         OpenVideo();
     }
     PlayerSyncDisplays();
     UpdatePause();
     PanelRefresh();
-    SaveSettings();
+    if (automatic) SaveCurrent();
+    else SaveSettings();
+}
+
+static void Select(const std::wstring& path) {
+    rotation.reset(g_library.size());
+    ApplyVideo(path, g_screen, false);
+}
+
+bool PlaylistContains(size_t i) { return rotation.contains(i); }
+
+void TogglePlaylistItem(size_t i) {
+    if (i >= g_library.size()) return;
+    if (rotation.contains(i)) std::erase(rotation.picks, i);
+    else rotation.picks.push_back(i);
+    rotation.reset(g_library.size());
+    SavePlaylist();
+    PanelRefresh();
+}
+
+static size_t RotationTarget() {
+    if (rotationDisplay.empty()) return 0;
+    for (size_t i = 0; i < g_displays.size(); ++i)
+        if (g_displays[i].key == rotationDisplay) return i + 1;
+    return SIZE_MAX;
+}
+
+static bool Advance(size_t target) {
+    if (target > g_displays.size() || g_displays.empty()) return false;
+    auto& current = g_displays[target ? target - 1 : 0].path;
+    auto pos = std::find_if(g_library.begin(), g_library.end(), [&](auto& p) { return SamePath(current, p); });
+    auto i = rotation.next(size_t(pos - g_library.begin()), g_library.size(), [](size_t index) {
+        DWORD attr = GetFileAttributesW(g_library[index].c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE));
+    });
+    if (i == g_library.size()) return false;
+    rotation.elapsed = rotation.last = 0;
+    ApplyVideo(g_library[i], target, true);
+    return true;
+}
+
+void PlaylistMenu(POINT point) {
+    auto count = rotation.count(g_library.size());
+    auto title = (rotation.picks.empty() ? L"Library (" : L"Playlist (") + std::to_wstring(count) + L")";
+    auto interval = L"Every " + std::to_wstring(rotation.minutes) + (rotation.minutes == 1 ? L" minute" : L" minutes");
+    auto target = RotationTarget();
+    std::wstring toggle = !rotation.enabled ? L"Auto change" : !target ? L"On all displays" :
+        target == SIZE_MAX ? L"Display offline" : L"On " + g_displays[target - 1].name;
+    std::vector<MenuItem> items{
+        {1, L"\xE893", L"Next wallpaper"},
+        {2, rotation.enabled ? L"\xE73E" : L"\xE823", toggle.c_str()},
+        {3, rotation.shuffle ? L"\xE73E" : L"\xE8B1", L"Shuffle"},
+        {4, L"\xE916", interval.c_str()}};
+    if (!rotation.picks.empty()) items.push_back({5, L"\xE8FD", L"Use full library"});
+    int choice = PopupAt(point, title, items);
+    if (!choice || !PanelWindow()) return;
+    if (choice == 1 || choice == 2) {
+        if (choice == 2 && rotation.enabled) rotation.enabled = false;
+        else if (count < 2) {
+            MessageBoxW(PanelWindow(), L"Add at least two videos. Right-click a thumbnail to include it in a custom playlist.", L"Playlist", MB_OK);
+            return;
+        } else if (choice == 1) {
+            if (!Advance(rotation.enabled ? RotationTarget() : g_screen))
+                MessageBoxW(PanelWindow(), L"No other video is available on this display.", L"Playlist", MB_OK);
+            return;
+        } else {
+            rotationDisplay = g_screen ? g_displays[g_screen - 1].key : L"";
+            rotation.enabled = true;
+        }
+    } else if (choice == 3) rotation.shuffle = !rotation.shuffle;
+    else if (choice == 4) {
+        std::vector<std::wstring> labels;
+        for (int m : Playlist::intervals) labels.push_back(std::to_wstring(m) + (m == 1 ? L" minute" : L" minutes"));
+        items.clear();
+        for (size_t i = 0; i < labels.size(); ++i)
+            items.push_back({Playlist::intervals[i], Playlist::intervals[i] == rotation.minutes ? L"\xE73E" : L"", labels[i].c_str()});
+        int minutes = PopupAt(point, L"Change every", items);
+        if (!minutes) return;
+        rotation.minutes = minutes;
+    } else if (choice == 5) rotation.picks.clear();
+    rotation.reset(g_library.size());
+    SavePlaylist();
+    PanelRefresh();
 }
 
 std::wstring DisplayLabel(int id) {
+    if (id == ID_PLAYLIST) {
+        if (!rotation.enabled) return L"Playlist";
+        return (rotation.shuffle ? L"Shuffle " : L"Auto ") + std::to_wstring(rotation.minutes) + L"m";
+    }
     if (id == ID_DISPLAY) return g_screen ? g_displays[g_screen - 1].name : L"All displays";
     if (id == ID_FIT) return modes[int(g_fit)];
     return g_fps ? std::to_wstring(g_fps) + L" FPS" : L"Original FPS";
@@ -311,6 +433,8 @@ static void RemoveVideo(size_t i) {
     if (i >= g_library.size()) return;
     bool current = SamePath(g_library[i], g_video);
     g_library.erase(g_library.begin() + i);
+    rotation.remove(i, g_library.size());
+    SavePlaylist();
     g_titles.erase(g_titles.begin() + i);
     for (auto& d : g_displays)
         if (std::find(g_library.begin(), g_library.end(), d.path) == g_library.end())
@@ -511,6 +635,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         EnsureWallpaper();
         if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
+        if (rotation.enabled && rotation.due(GetTickCount64(), g_paused || g_picking || g_notice == Notice::Working || PanelBusy()))
+            Advance(RotationTarget());
         return 0;
     case WM_APP_FRAME:
         PlayerFrame();

@@ -54,6 +54,12 @@ The installer is written to `dist/`. It installs per user and offers an optional
 
 If Nocturne is already running, launching it again brings up the existing panel.
 
+## Playlists
+
+Open **Playlist** to play the library in order or turn on **Shuffle**. Right-click thumbnails and choose **Add to playlist** to make a selection in that order. A check mark identifies selected videos. **Use full library** clears the selection without deleting videos.
+
+Select a display or **All displays**, then enable **Auto change** with at least two videos. The target stays fixed when you browse other displays. Choose an interval of 1, 5, 10, 15, 30 or 60 minutes. The countdown pauses with playback. **Next wallpaper** advances immediately.
+
 ## Updates
 
 Nocturne checks [GitHub Releases](https://github.com/gabgtps/Nocturne/releases) in the background once a day by default. Turn off **Check daily for updates** in Settings to use manual checks only. Checks send the app version in the user agent, without video paths or settings.

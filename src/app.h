@@ -13,7 +13,7 @@ constexpr UINT WM_APP_MEDIA = WM_APP + 2;     // wParam: event, lParam: generasi
 constexpr UINT WM_APP_OPTIMIZE = WM_APP + 3;  // wParam: persen, OPT_DONE, atau OPT_FAILED
 enum { OPT_DONE = 1000, OPT_FAILED };
 
-enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE, ID_DISPLAY, ID_FIT, ID_FPS };
+enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE, ID_DISPLAY, ID_FIT, ID_FPS, ID_PLAYLIST };
 enum { ID_ITEM = 1000, ID_REMOVE = 5000 };  // + indeks koleksi
 
 // main.cpp
@@ -58,6 +58,10 @@ Fit WallpaperFit();
 int FrameLimit();
 std::wstring DisplayLabel(int id);
 void DisplayMenu(int id, POINT point);
+void PlaylistMenu(POINT point);
+bool PlaylistContains(size_t i);
+void TogglePlaylistItem(size_t i);
+bool PanelBusy();
 void PlayerSyncDisplays();
 void PlayerFrame();
 
