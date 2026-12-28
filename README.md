@@ -56,7 +56,13 @@ If Nocturne is already running, launching it again brings up the existing panel.
 
 ## Playlists
 
-Open **Playlist** to play the library in order or turn on **Shuffle**. Right-click thumbnails and choose **Add to playlist** to make a selection in that order. A check mark identifies selected videos. **Use full library** clears the selection without deleting videos.
+In **Settings → Automation and hotkeys**, configure any of these options:
+
+- Add a daily time (24-hour local clock) and wallpaper, then save. The latest scheduled wallpaper applies to all displays on startup or resume, including yesterday's last slot before the first change of the day. Auto change continues from each scheduled switch. Remove all entries to stop scheduling.
+- Enter foreground app names such as `game.exe;obs64.exe` to pause playback and the rotation timer while one has focus. Other pause conditions still apply.
+- Enable **Ctrl+Alt+P** to toggle manual pause and **Ctrl+Alt+N** for the next wallpaper. Both shortcuts work from the tray and use the same playlist as the panel.
+
+Open **Playlist** to play the library in order or turn on **Shuffle** to play each available item once per cycle without consecutive repeats. Right-click thumbnails and choose **Add to playlist** to make a selection in that order. A check mark identifies selected videos. **Use full library** clears the selection without deleting videos.
 
 Select a display or **All displays**, then enable **Auto change** with at least two videos. The target stays fixed when you browse other displays. Choose an interval of 1, 5, 10, 15, 30 or 60 minutes. The countdown pauses on manual pause, battery pause, lock and display sleep. When other windows cover the desktop, the countdown continues and one pending change runs when the desktop becomes visible. **Next wallpaper** advances immediately.
 

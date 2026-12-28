@@ -466,11 +466,11 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
         g.FillRectangle(&b, F(Box(kW - kSheet, 0, kSheet, kH)));
         int ax = kW - kSheet + 28;
         Text(g, L"Settings", Box(ax, 70, 240, 54), *g_fTitle, C(kText));
-        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 352, 280, 26), *g_fHead, C(kText));
-        Text(g, L"Updates from GitHub Releases", Box(ax, 378, 280, 20), *g_fSmall, C(kMuted));
+        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 381, 280, 26), *g_fHead, C(kText));
+        Text(g, L"Updates from GitHub Releases", Box(ax, 407, 280, 20), *g_fSmall, C(kMuted));
         Text(g, L"Closing this window keeps", Box(ax, kH - 78, 190, 20), *g_fSmall, C(kMuted));
         Text(g, L"your wallpaper on.", Box(ax, kH - 58, 190, 20), *g_fSmall, C(kMuted));
-        for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
+        for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
         g.ResetTransform();
     }
     for (int id : {ID_DISPLAY, ID_FIT, ID_FPS, ID_PLAYLIST}) PaintButton(g, GetDlgItem(g_panel, id), st);
@@ -648,7 +648,8 @@ static void Layout() {
     Place(ID_BATTERY, sx, 194, sw, 44);
     Place(ID_STARTUP, sx, 242, sw, 44);
     Place(ID_AUTOUPDATE, sx, 290, sw, 44);
-    Place(ID_UPDATE, kW - kSheet + 28, 405, kSheet - 56, 36);
+    Place(ID_AUTOMATION, kW - kSheet + 28, 338, kSheet - 56, 34);
+    Place(ID_UPDATE, kW - kSheet + 28, 434, kSheet - 56, 36);
     Place(ID_EXIT, kW - 28 - 76, kH - 75, 76, 34);
     PlaceTitle();
     PlaceTiles();
@@ -729,7 +730,7 @@ static void ShowSheet(bool show) {
     } else {
         g_slide = show ? 1.0f : 0.0f;
     }
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
+    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
     SetWindowPos(g_strip, nullptr, 0, 0, StripWidth(), S(kTileH + 2 * kRing), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     PlaceTiles();
     PlaceTitle();
@@ -1165,6 +1166,7 @@ void PanelShow() {
     AddButton(g_panel, ID_BATTERY, L"Pause on battery");
     AddButton(g_panel, ID_STARTUP, L"Start with Windows");
     AddButton(g_panel, ID_AUTOUPDATE, L"Check daily for updates");
+    AddButton(g_panel, ID_AUTOMATION, L"Automation and hotkeys");
     AddButton(g_panel, ID_UPDATE, UpdateLabel());
     AddButton(g_panel, ID_EXIT, L"Quit");
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_panel, HMENU(INT_PTR(ID_EDIT)), inst, nullptr);
@@ -1175,7 +1177,7 @@ void PanelShow() {
     AddButton(g_panel, ID_GEAR, L"Settings");
     AddButton(g_panel, ID_MIN, L"Minimize");
     AddButton(g_panel, ID_CLOSE, L"Close");
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
+    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
     FitWindow();
     PanelRefresh();
 

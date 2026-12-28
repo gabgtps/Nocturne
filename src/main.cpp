@@ -1,5 +1,6 @@
 #include "app.h"
 #include "playlist.h"
+#include "automation.h"
 #include <algorithm>
 #include <shobjidl.h>
 #include <wrl.h>
@@ -41,6 +42,7 @@ static const wchar_t* g_status = L"";
 static const wchar_t* g_error;
 static std::vector<std::wstring> g_library, g_titles;
 static Playlist rotation;
+static Automation automation;
 static std::wstring rotationDisplay;
 static Notice g_notice;
 static int g_progress;
@@ -90,6 +92,7 @@ static void LoadSettings() {
             g_library.push_back(eq + 1);
             g_titles.push_back(t);
         }
+    automation.load(g_ini, g_library.size());
     rotation.enabled = GetPrivateProfileIntW(L"Playlist", L"Auto", 0, g_ini.c_str()) != 0;
     rotation.shuffle = GetPrivateProfileIntW(L"Playlist", L"Shuffle", 0, g_ini.c_str()) != 0;
     int minutes = GetPrivateProfileIntW(L"Playlist", L"Minutes", 5, g_ini.c_str());
@@ -226,10 +229,12 @@ static void AddTray() {
 
 static void UpdatePause() {
     bool battery = g_batteryPause && OnBattery();
-    g_covered = !g_userPaused && !g_locked && !g_displayOff && !battery && g_coveredPause && AllMonitorsCovered();
+    bool rule = automation.matchesForeground();
+    g_covered = !rule && !g_userPaused && !g_locked && !g_displayOff && !battery && g_coveredPause && AllMonitorsCovered();
     const wchar_t* why = g_userPaused                             ? L"Paused"
                          : g_locked || g_displayOff                ? L"Paused while the screen is off or locked"
                          : battery                                 ? L"Paused to save battery"
+                         : rule                                    ? L"Paused by an app rule"
                          : g_covered                               ? L"Paused while apps cover the screen"
                                                                    : nullptr;
     bool p = why != nullptr;
@@ -333,6 +338,38 @@ static bool Advance(size_t target) {
     rotation.last = GetTickCount64();
     ApplyVideo(g_library[i], target, true);
     return true;
+}
+
+static void EditAutomation() {
+    if (!PanelWindow() || PanelBusy()) return;
+    auto draft = automation;
+    if (!draft.edit(PanelWindow(), g_titles)) return;
+    if (draft.hotkeys != automation.hotkeys && !SetShortcuts(g_main, draft.hotkeys)) {
+        draft.hotkeys = false;
+        MessageBoxW(PanelWindow(), L"Another app may be using these shortcuts. Global hotkeys remain off.", kName, MB_ICONWARNING);
+    }
+    if (!draft.save(g_ini)) {
+        if (draft.hotkeys != automation.hotkeys) SetShortcuts(g_main, automation.hotkeys);
+        MessageBoxW(PanelWindow(), L"Could not save automation settings.", kName, MB_ICONWARNING);
+        return;
+    }
+    if (draft.daily != automation.daily) draft.resetSchedule();
+    automation = std::move(draft);
+    UpdatePause();
+}
+
+static void RunSchedule() {
+    if (automation.daily.empty() || g_paused || g_displays.empty()) return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    auto index = automation.due(now);
+    if (index >= g_library.size()) return;
+    const auto& path = g_library[index];
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE))) return;
+    rotation.reset(g_library.size());
+    if (std::any_of(g_displays.begin(), g_displays.end(), [&](auto& d) { return !SamePath(path, d.path); }))
+        ApplyVideo(path, 0, true);
 }
 
 void PlaylistMenu(POINT point) {
@@ -467,6 +504,10 @@ static void RemoveVideo(size_t i) {
     bool current = SamePath(g_library[i], g_video);
     g_library.erase(g_library.begin() + i);
     rotation.remove(i, g_library.size());
+    if (!automation.daily.empty()) {
+        automation.remove(i);
+        automation.save(g_ini);
+    }
     SavePlaylist();
     g_titles.erase(g_titles.begin() + i);
     for (auto& d : g_displays)
@@ -662,17 +703,25 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     switch (msg) {
-    case WM_TIMER:
+    case WM_HOTKEY:
+        if (automation.hotkeys && !g_picking && !PanelBusy() && g_notice != Notice::Working) {
+            if (w == ID_PAUSE) SendMessageW(h, WM_COMMAND, ID_PAUSE, 0);
+            if (w == ID_NEXT) Advance(rotation.enabled ? RotationTarget() : g_screen);
+        }
+        return 0;
+    case WM_TIMER: {
         if (w != kTimer) return 0;
         EnsureWallpaper();
         if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
+        bool defer = g_covered || g_picking || g_notice == Notice::Working || PanelBusy();
+        if (!defer) RunSchedule();
         if (rotation.enabled) {
-            bool defer = g_covered || g_picking || g_notice == Notice::Working || PanelBusy();
             if (rotation.due(GetTickCount64(), g_paused && !g_covered, defer)) Advance(RotationTarget());
             RefreshCountdown();
         }
         return 0;
+    }
     case WM_APP_FRAME:
         PlayerFrame();
         return 0;
@@ -718,6 +767,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case ID_PAUSE: g_userPaused = !g_userPaused; UpdatePause(); PanelRefresh(); break;
         case ID_BATTERY: g_batteryPause = !g_batteryPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
         case ID_COVERED: g_coveredPause = !g_coveredPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
+        case ID_AUTOMATION: EditAutomation(); break;
         case ID_AUTOUPDATE: ToggleUpdates(g_ini); break;
         case ID_UPDATE: CheckUpdate(); break;
         case ID_STARTUP: ToggleStartup(); PanelRefresh(); break;
@@ -729,6 +779,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        if (automation.hotkeys) SetShortcuts(h, false);
         if (PanelWindow()) DestroyWindow(PanelWindow());
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
         PostQuitMessage(0);
@@ -785,6 +836,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return 1;
     }
     AddTray();
+    if (automation.hotkeys && !SetShortcuts(g_main, true)) {
+        automation.hotkeys = false;
+        NOTIFYICONDATAW notice = g_tray;
+        notice.uFlags = NIF_INFO;
+        wcscpy_s(notice.szInfoTitle, kName);
+        wcscpy_s(notice.szInfo, L"Global hotkeys are unavailable. Check for shortcut conflicts.");
+        Shell_NotifyIconW(NIM_MODIFY, &notice);
+    }
     WTSRegisterSessionNotification(g_main, NOTIFY_FOR_THIS_SESSION);
     HPOWERNOTIFY power = RegisterPowerSettingNotification(g_main, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     EnsureWallpaper();
