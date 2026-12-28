@@ -51,6 +51,8 @@ static WPARAM g_loading;
 static std::vector<std::wstring> g_shown;
 static std::wstring g_current;
 static int g_scroll;
+static int g_dragX, g_dragScroll;
+static bool g_dragThumb;
 static bool g_sheet, g_editing;
 static float g_slide, g_slideFrom;
 using Clock = std::chrono::steady_clock;
@@ -307,6 +309,7 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     GetWindowRect(h, &rc);
     MapWindowPoints(nullptr, g_panel, reinterpret_cast<POINT*>(&rc), 2);
     int id = GetDlgCtrlID(h);
+    if (id >= ID_ITEM && !g.IsVisible(F(rc))) return;
     wchar_t label[MAX_PATH];
     GetWindowTextW(h, label, MAX_PATH);
     bool toggle = id == ID_COVERED || id == ID_BATTERY || id == ID_STARTUP || id == ID_AUTOUPDATE || id == ID_HOTKEYS;
@@ -321,7 +324,6 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE || id == ID_AUTOMATION) rad = r.Height / 2;
 
     if (path) {
-        if (rc.right < 0 || rc.left >= S(kW)) return;
         HBITMAP t = Thumb(*path);
         if (t) {
             Gdiplus::Bitmap img(t, nullptr);
@@ -436,6 +438,26 @@ static int AddLeft(float slide) {
 }
 static int StripRight(float slide) { return AddLeft(slide) - S(kTileGap - kRing); }
 
+static int StripWidth() { return std::max(0, StripRight(g_sheet ? 1.0f : 0.0f) - S(kPad - kRing)); }
+
+static int ScrollLimit() {
+    int end = S(kPad) + int(g_shown.size()) * S(kTileW + kTileGap);
+    return std::max(0, end - AddLeft(g_sheet ? 1.0f : 0.0f));
+}
+
+static RECT ScrollTrack() {
+    int x = S(kPad), y = S(kH - 16);
+    return {x, y, x + StripWidth() - 2 * S(kRing), y + S(4)};
+}
+
+static RECT ScrollThumb(RECT track, int limit) {
+    if (!limit) return track;
+    int width = track.right - track.left;
+    int thumb = std::max(S(36), MulDiv(width, StripWidth(), StripWidth() + limit));
+    int x = track.left + MulDiv(g_scroll, width - thumb, limit);
+    return {x, track.top, x + thumb, track.bottom};
+}
+
 static void PaintOverlay(Gdiplus::Graphics& g) {
     AppState st = GetAppState();
     bool empty = st.video.empty();
@@ -475,6 +497,11 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
     g.SetClip(Gdiplus::RectF(float(strip.left), 0, float(StripRight(g_slide) - strip.left), float(S(kH))));
     for (HWND b = GetWindow(g_strip, GW_CHILD); b; b = GetWindow(b, GW_HWNDNEXT)) PaintButton(g, b, st);
     g.SetClip(Gdiplus::RectF(0, 0, edge, float(S(kH))));
+    if (int limit = ScrollLimit(); limit && !g_panelClock) {
+        RECT track = ScrollTrack();
+        FillRound(g, F(track), float(S(2)), C(kText, 45));
+        FillRound(g, F(ScrollThumb(track, limit)), float(S(2)), C(kText, GetCapture() == g_panel ? 240 : 155));
+    }
     if (!empty) PaintButton(g, GetDlgItem(g_panel, ID_PAUSE), st, true);
     g.TranslateTransform(float(AddLeft(g_slide) - AddLeft(g_sheet ? 1.0f : 0.0f)), 0);
     PaintButton(g, GetDlgItem(g_panel, ID_ADD), st);
@@ -520,13 +547,10 @@ static void Redraw() {
     if (g_panel && !g_panelClock) RedrawWindow(g_panel, nullptr, nullptr, RDW_INTERNALPAINT | RDW_NOCHILDREN);
 }
 
-static int StripWidth() { return std::max(0, StripRight(g_sheet ? 1.0f : 0.0f) - S(kPad - kRing)); }
-
 static void PlaceTiles() {
     int step = S(kTileW + kTileGap), n = int(g_shown.size());
     int addW = n ? 48 : 126, addH = n ? 48 : 40;
-    int total = n * step - S(kTileGap) + S(2 * kRing);
-    g_scroll = std::clamp(g_scroll, 0, std::max(0, total - StripWidth()));
+    g_scroll = std::clamp(g_scroll, 0, ScrollLimit());
     SetWindowPos(g_strip, nullptr, S(kPad - kRing), S(kStripY - kRing), StripWidth(), S(kTileH + 2 * kRing), SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(GetDlgItem(g_panel, ID_ADD), nullptr, AddLeft(g_sheet ? 1.0f : 0.0f), S(kStripY + (kTileH - addH) / 2), S(addW), S(addH),
                  SWP_NOZORDER | SWP_NOACTIVATE);
@@ -534,6 +558,20 @@ static void PlaceTiles() {
         SetWindowPos(GetDlgItem(g_strip, ID_ITEM + i), nullptr, S(kRing) + i * step - g_scroll, S(kRing), S(kTileW), S(kTileH),
                      SWP_NOZORDER | SWP_NOACTIVATE);
     Redraw();
+}
+
+static int ThumbOffset(int dx) {
+    int limit = ScrollLimit();
+    RECT track = ScrollTrack(), thumb = ScrollThumb(track, limit);
+    int travel = track.right - track.left - (thumb.right - thumb.left);
+    return travel > 0 ? MulDiv(dx, limit, travel) : 0;
+}
+
+static void ScrollTo(int offset) {
+    offset = std::clamp(offset, 0, ScrollLimit());
+    if (offset == g_scroll) return;
+    g_scroll = offset;
+    PlaceTiles();
 }
 
 static void PlaceTitle() {
@@ -590,7 +628,21 @@ static void ConfirmRemove(POINT p, int index) {
 static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     int id = GetDlgCtrlID(h);
     switch (msg) {
+    case WM_MOUSEHWHEEL:
+    case WM_MOUSEWHEEL:
+        return SendMessageW(g_panel, msg, w, l);
     case WM_MOUSEMOVE:
+        if (GetCapture() == h && GetParent(h) == g_strip && (w & MK_LBUTTON) && ScrollLimit()) {
+            POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            MapWindowPoints(h, g_panel, &p, 1);
+            if (std::abs(int(p.x) - g_dragX) >= GetSystemMetricsForDpi(SM_CXDRAG, g_dpi)) {
+                // Transfer capture to cancel the native button click once dragging starts.
+                g_dragThumb = false;
+                SetCapture(g_panel);
+                ScrollTo(g_dragScroll + g_dragX - p.x);
+                return 0;
+            }
+        }
         if (g_hot != h) {
             g_hot = h;
             TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0};
@@ -602,8 +654,15 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
         if (g_hot == h) g_hot = nullptr;
         Redraw();
         break;
-    case WM_KILLFOCUS:
     case WM_LBUTTONDOWN:
+        if (GetParent(h) == g_strip && ScrollLimit()) {
+            POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            MapWindowPoints(h, g_panel, &p, 1);
+            g_dragX = p.x;
+            g_dragScroll = g_scroll;
+        }
+        [[fallthrough]];
+    case WM_KILLFOCUS:
     case WM_LBUTTONUP:
     case WM_KEYUP:
     case WM_UPDATEUISTATE:
@@ -613,7 +672,7 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
     case WM_SETFOCUS:
-        if (GetParent(h) == g_strip) {
+        if (GetParent(h) == g_strip && !(GetKeyState(VK_LBUTTON) & 0x8000)) {
             RECT r;
             GetWindowRect(h, &r);
             MapWindowPoints(nullptr, g_strip, reinterpret_cast<POINT*>(&r), 2);
@@ -803,14 +862,38 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         ScreenToClient(h, &p);
         return p.y < S(58) ? HTCAPTION : HTCLIENT;
     }
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         EndRename(true);
-        if (g_sheet) {
-            POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-            MapWindowPoints(h, g_panel, &p, 1);
-            if (p.x < S(kW - kSheet)) ShowSheet(false);
-        }
+        POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        MapWindowPoints(h, g_panel, &p, 1);
+        RECT hit = ScrollTrack();
+        InflateRect(&hit, 0, S(9));
+        if (int limit = ScrollLimit(); limit && PtInRect(&hit, p)) {
+            RECT thumb = ScrollThumb(ScrollTrack(), limit);
+            if (p.x < thumb.left || p.x >= thumb.right) {
+                ScrollTo(ThumbOffset(p.x - hit.left - (thumb.right - thumb.left) / 2));
+            }
+            g_dragThumb = true;
+            g_dragX = p.x;
+            g_dragScroll = g_scroll;
+            SetCapture(g_panel);
+            Redraw();
+        } else if (g_sheet && p.x < S(kW - kSheet)) ShowSheet(false);
         return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (h == g_panel && GetCapture() == h) {
+            int dx = GET_X_LPARAM(l) - g_dragX;
+            ScrollTo(g_dragScroll + (g_dragThumb ? ThumbOffset(dx) : -dx));
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (GetCapture() == h) ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        Redraw();
+        break;
     case WM_CTLCOLORBTN:
         return LRESULT(GetStockObject(NULL_BRUSH));
     case WM_DRAWITEM:
@@ -860,10 +943,12 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         if (g_panelClock) g_panelClock->pending = false;
         return 0;
     }
-    case WM_MOUSEWHEEL:
-        g_scroll -= GET_WHEEL_DELTA_WPARAM(w) * S(kTileW + kTileGap) / WHEEL_DELTA;
-        PlaceTiles();
+    case WM_MOUSEHWHEEL:
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(w) * S(kTileW + kTileGap) / WHEEL_DELTA;
+        ScrollTo(g_scroll + (msg == WM_MOUSEHWHEEL ? delta : -delta));
         return 0;
+    }
     case WM_DROPFILES: {
         HDROP drop = HDROP(w);
         auto files = DroppedVideos(drop);
