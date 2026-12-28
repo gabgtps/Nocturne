@@ -41,6 +41,7 @@ static bool g_coveredPause = true;
 static bool g_paused, g_covered;
 static const wchar_t* g_status = L"";
 static const wchar_t* g_error;
+static bool g_primaryError;
 static std::vector<std::wstring> g_library, g_titles;
 static Playlist rotation;
 static Automation automation;
@@ -63,7 +64,7 @@ struct FileProbe {
     std::vector<std::wstring> paths;
     std::vector<bool> missing;
 };
-static bool g_playerReady = true, g_probing;
+static bool g_playerReady = true, g_probing, g_probePending;
 static Backoff g_playerRetry, g_fileRetry;
 static std::vector<std::wstring> g_missing;
 
@@ -270,7 +271,9 @@ static void UpdatePause() {
     }
 }
 
-static void Fail(const wchar_t* text) {
+static void Fail(const wchar_t* text, bool primary = true) {
+    if (!primary && g_primaryError) return;
+    g_primaryError = primary;
     g_error = text;
     UpdatePause();
     if (PanelWindow()) return;
@@ -296,6 +299,7 @@ static void CALLBACK ProbeFiles(PTP_CALLBACK_INSTANCE instance, void* data) {
 
 // Offline drives can block file queries for seconds, so check them on a worker.
 static void StartProbe() {
+    g_probePending = true;
     if (g_probing) return;
     auto probe = std::make_unique<FileProbe>();
     probe->notify = g_main;
@@ -303,12 +307,15 @@ static void StartProbe() {
     for (auto& d : g_displays)
         if (!d.path.empty() && !Contains(probe->paths, d.path)) probe->paths.push_back(d.path);
     std::erase_if(g_missing, [&](auto& path) { return !Contains(probe->paths, path); });
-    if (probe->paths.empty() || !TrySubmitThreadpoolCallback(ProbeFiles, probe.get(), nullptr)) return;
+    g_probePending = false;
+    if (probe->paths.empty()) return;
+    if (!TrySubmitThreadpoolCallback(ProbeFiles, probe.get(), nullptr)) return;
     probe.release();
     g_probing = true;
 }
 
 static void OpenVideo() {
+    g_primaryError = false;
     g_error = nullptr;
     std::erase_if(g_missing, [](auto& path) { return SamePath(path, g_video); });
     if (!g_playerReady) return;
@@ -333,6 +340,8 @@ static void OnProbe(const FileProbe& probe) {
     bool found = false, reopen = false;
     for (size_t i = 0; i < probe.paths.size(); ++i) {
         auto& path = probe.paths[i];
+        if (!SamePath(path, g_video) && std::none_of(g_displays.begin(), g_displays.end(),
+            [&](auto& d) { return SamePath(d.path, path); })) continue;
         bool known = Contains(g_missing, path);
         if (probe.missing[i]) {
             if (known) continue;
@@ -345,7 +354,7 @@ static void OnProbe(const FileProbe& probe) {
         }
     }
     if (!found) return;
-    if (g_missing.empty()) g_error = nullptr;
+    if (g_missing.empty() && !g_primaryError) g_error = nullptr;
     if (reopen) OpenVideo();
     PlayerSyncDisplays();
     UpdatePause();
@@ -366,7 +375,7 @@ static void ApplyVideo(const std::wstring& path, size_t target, bool automatic) 
     for (size_t i = 0; i < g_displays.size(); ++i)
         if (!target || first || target == i + 1) g_displays[i].path = path;
     if (!automatic) g_userPaused = false;
-    g_error = nullptr;
+    if (!g_primaryError) g_error = nullptr;
     if (target <= 1 || first) {
         g_video = path;
         OpenVideo();
@@ -478,11 +487,21 @@ static void RunSchedule() {
     if (automation.daily.empty() || g_paused || g_displays.empty()) return;
     SYSTEMTIME now;
     GetLocalTime(&now);
-    auto index = automation.due(now);
+    static Backoff retry;
+    static uint64_t previous = UINT64_MAX;
+    uint64_t slot;
+    auto index = automation.due(now, slot);
     if (index >= g_library.size()) return;
+    if (previous != slot) {
+        previous = slot;
+        retry = {};
+    }
+    if (!retry.due(GetTickCount64())) return;
     const auto& path = g_library[index];
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE))) return;
+    retry = {};
+    automation.markApplied(slot);
     rotation.reset(g_library.size());
     if (std::any_of(g_displays.begin(), g_displays.end(), [&](auto& d) { return !SamePath(path, d.path); }))
         ApplyVideo(path, 0, true);
@@ -832,7 +851,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_TIMER: {
         if (w != kTimer) return 0;
         EnsureWallpaper();
-        if (!g_missing.empty() && !g_probing && g_fileRetry.due(GetTickCount64())) StartProbe();
+        if (!g_probing && (g_probePending || (!g_missing.empty() && g_fileRetry.due(GetTickCount64())))) StartProbe();
         if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
         bool defer = g_covered || g_picking || g_notice == Notice::Working || PanelBusy();
@@ -873,7 +892,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP_MEDIA:
         if (!PlayerOnEvent(w, l) && !PlayerDeviceLost()) {
-            Fail(L"This video can't be played. Try an H.264 MP4.");
+            Fail(L"This video can't be played. Try an H.264 MP4.", l >= 0);
             StartProbe();
         } else CheckSize();
         return 0;

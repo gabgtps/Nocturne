@@ -50,7 +50,7 @@ void Automation::remove(size_t index) {
     for (auto& entry : daily) if (entry.second > index) --entry.second;
 }
 
-size_t Automation::due(const SYSTEMTIME& time) {
+size_t Automation::due(const SYSTEMTIME& time, uint64_t& slot) const {
     if (daily.empty()) return SIZE_MAX;
     auto it = daily.upper_bound(time.wHour * 60 + time.wMinute);
     FILETIME ft;
@@ -61,10 +61,8 @@ size_t Automation::due(const SYSTEMTIME& time) {
         --day;
     }
     --it;
-    auto slot = day * 1440 + it->first;
-    if (slot == applied) return SIZE_MAX;
-    applied = slot;
-    return it->second;
+    slot = day * 1440 + it->first;
+    return slot == applied ? SIZE_MAX : it->second;
 }
 
 static std::wstring ExeName(HWND window) {

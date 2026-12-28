@@ -135,7 +135,7 @@ struct Job {
     Release release;
     Bytes data;
     bool download = false, manual = false, staging = false, ok = false;
-    std::wstring app, stage, id;
+    std::wstring app, stage, id, ini;
     std::atomic<bool> done{false};
 };
 
@@ -340,6 +340,12 @@ bool Stage(const std::shared_ptr<Job>& job) {
     auto path = dir + L"Nocturne-" + id + L".exe";
     winrt::handle file{CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (file.get() == INVALID_HANDLE_VALUE) { file.detach(); return false; }
+    // Remember only our GUID so an interrupted scan can be cleaned up on the next launch.
+    if (!WritePrivateProfileStringW(L"Updates", L"StagedId", id, job->ini.c_str())) {
+        file.close();
+        DeleteFileW(path.c_str());
+        return false;
+    }
     DWORD written = 0;
     bool ok = WriteFile(file.get(), job->data.data(), DWORD(job->data.size()), &written, nullptr)
            && written == job->data.size() && FlushFileBuffers(file.get());
@@ -411,6 +417,15 @@ bool AutoUpdates() { return automatic; }
 const wchar_t* UpdateLabel() { return label.c_str(); }
 
 void InitUpdates(const std::wstring& ini) {
+    wchar_t id[40]{};
+    GUID guid{};
+    if (GetPrivateProfileStringW(L"Updates", L"StagedId", L"", id, ARRAYSIZE(id), ini.c_str()) == 38 &&
+        SUCCEEDED(CLSIDFromString(id, &guid))) {
+        auto dir = ini.substr(0, ini.find_last_of(L'\\') + 1);
+        auto path = dir + L"Nocturne-" + id + L".exe";
+        if (DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
+            WritePrivateProfileStringW(L"Updates", L"StagedId", nullptr, ini.c_str());
+    }
     automatic = GetPrivateProfileIntW(L"Updates", L"Automatic", 1, ini.c_str()) != 0;
     auto last = GetPrivateProfileIntW(L"Updates", L"LastCheck", 0, ini.c_str());
     auto now = time(nullptr);
@@ -461,6 +476,7 @@ void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
             DeleteObject(prompt.background);
             if (choice == IDOK) {
                 try {
+                    job->ini = ini;
                     job->staging = true;
                     std::thread(RunStage, job).detach();
                     label = L"Preparing update...";
@@ -509,11 +525,9 @@ void UpdateReady(const wchar_t* argument) {
 void FinishUpdate() {
     const auto& r = replacement;
     if (!r.job) {
-        // The user quit while the update was being saved.
-        if (pending && pending->staging) {
-            for (int i = 0; i < 200 && !pending->done; ++i) Sleep(50);
-            if (pending->done && pending->ok) DeleteFileW(pending->stage.c_str());
-        }
+        // A detached worker may still be waiting for antivirus. Never wait on it here.
+        if (pending && pending->staging && pending->done && pending->ok)
+            DeleteFileW(pending->stage.c_str());
         return;
     }
     auto name = L"Local\\Nocturne.Ready." + r.id;

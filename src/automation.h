@@ -14,7 +14,8 @@ struct Automation {
     bool edit(HWND owner);
     bool matchesForeground() const;
     void remove(size_t index);
-    size_t due(const SYSTEMTIME& time);
+    size_t due(const SYSTEMTIME& time, uint64_t& slot) const;
+    void markApplied(uint64_t slot) { applied = slot; }
 
     void resetSchedule() { applied = UINT64_MAX; }
 
