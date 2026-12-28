@@ -134,7 +134,8 @@ bool Verified(const Bytes& data, const Release& release) {
 struct Job {
     Release release;
     Bytes data;
-    bool download = false, manual = false, ok = false;
+    bool download = false, manual = false, staging = false, ok = false;
+    std::wstring app, stage, id;
     std::atomic<bool> done{false};
 };
 
@@ -327,6 +328,7 @@ bool Matches(HANDLE file, const Bytes& bytes) {
     return false;
 }
 
+// Runs on a worker because saving the attachment can wait for an antivirus scan.
 bool Stage(const std::shared_ptr<Job>& job) {
     wchar_t exe[MAX_PATH]{}, id[40]{};
     GUID guid{};
@@ -348,11 +350,20 @@ bool Stage(const std::shared_ptr<Job>& job) {
         IID_PPV_ARGS(attachment.put()))) && SUCCEEDED(attachment->SetLocalPath(path.c_str())) &&
         SUCCEEDED(attachment->SetSource(url.c_str())) && SUCCEEDED(attachment->Save()) &&
         ExpectedVersion(path, job->release)) {
-        replacement = {app, path, app + L"." + id + L".previous", id, job};
+        job->app = app;
+        job->stage = path;
+        job->id = id;
         return true;
     }
     DeleteFileW(path.c_str());
     return false;
+}
+
+void RunStage(std::shared_ptr<Job> job) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    job->ok = SUCCEEDED(hr) && Stage(job);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    job->done = true;
 }
 
 bool RestartChecked(const Replacement& r, HANDLE ready) {
@@ -430,7 +441,15 @@ void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
     auto job = pending;
     job->done = false; // Modal dialogs pump WM_TIMER. Keep this job reserved until they close.
     auto owner = PanelWindow() ? PanelWindow() : GetMainWindow();
-    if (job->download) {
+    if (job->staging) {
+        if (job->ok) {
+            replacement = {job->app, job->stage, job->app + L"." + job->id + L".previous", job->id, job};
+            PostMessageW(GetMainWindow(), WM_COMMAND, ID_EXIT, 0);
+        } else {
+            MessageBoxW(owner, L"Could not verify or save the update. Keep the name Nocturne.exe in a writable folder.", L"Nocturne", MB_ICONWARNING);
+        }
+        label = L"Download " + available.tag;
+    } else if (job->download) {
         label = L"Download " + available.tag;
         if (!job->ok) {
             MessageBoxW(owner, L"Download or SHA-256 verification failed. No files were replaced.", L"Nocturne", MB_ICONERROR);
@@ -441,10 +460,15 @@ void UpdateTick(const std::wstring& ini, NOTIFYICONDATAW tray) {
             auto choice = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), owner, UpdateDialog, LPARAM(&prompt));
             DeleteObject(prompt.background);
             if (choice == IDOK) {
-                label = L"Preparing update...";
-                PanelRefresh();
-                if (Stage(job)) PostMessageW(GetMainWindow(), WM_COMMAND, ID_EXIT, 0);
-                else MessageBoxW(owner, L"Could not verify or save the update. Keep the name Nocturne.exe in a writable folder.", L"Nocturne", MB_ICONWARNING);
+                try {
+                    job->staging = true;
+                    std::thread(RunStage, job).detach();
+                    label = L"Preparing update...";
+                    PanelRefresh();
+                    return;
+                } catch (const std::system_error&) {
+                    MessageBoxW(owner, L"Could not prepare the update. Try again.", L"Nocturne", MB_ICONWARNING);
+                }
             } else if (choice == -1) MessageBoxW(owner, L"Unable to open the update dialog.", L"Nocturne", MB_ICONERROR);
         }
         label = L"Download " + available.tag;
@@ -484,7 +508,14 @@ void UpdateReady(const wchar_t* argument) {
 // The previous process remains alive only during the startup check.
 void FinishUpdate() {
     const auto& r = replacement;
-    if (!r.job) return;
+    if (!r.job) {
+        // The user quit while the update was being saved.
+        if (pending && pending->staging) {
+            for (int i = 0; i < 200 && !pending->done; ++i) Sleep(50);
+            if (pending->done && pending->ok) DeleteFileW(pending->stage.c_str());
+        }
+        return;
+    }
     auto name = L"Local\\Nocturne.Ready." + r.id;
     winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, name.c_str())};
     bool moved = event && GetLastError() != ERROR_ALREADY_EXISTS &&
