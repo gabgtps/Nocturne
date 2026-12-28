@@ -1,6 +1,8 @@
 #include "app.h"
 #include "automation.h"
 #include <algorithm>
+#include <commctrl.h>
+#include <dwmapi.h>
 #include <shlwapi.h>
 
 static int Minute(const std::wstring& s) {
@@ -10,7 +12,7 @@ static int Minute(const std::wstring& s) {
     return hour < 24 ? hour * 60 + (s[3] - L'0') * 10 + s[4] - L'0' : -1;
 }
 
-static std::wstring Clock(int minute) {
+std::wstring Clock(int minute) {
     wchar_t text[6];
     swprintf_s(text, L"%02d:%02d", minute / 60, minute % 60);
     return text;
@@ -65,26 +67,33 @@ size_t Automation::due(const SYSTEMTIME& time) {
     return it->second;
 }
 
-bool Automation::matchesForeground() const {
-    if (apps.empty()) return false;
+static std::wstring ExeName(HWND window) {
     DWORD pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    if (!pid || pid == GetCurrentProcessId()) return false;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return {};
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+    if (!process) return {};
     wchar_t path[1024];
     DWORD length = ARRAYSIZE(path);
     bool ok = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
     CloseHandle(process);
-    if (!ok) return false;
-    auto name = PathFindFileNameW(path);
+    return ok ? PathFindFileNameW(path) : L"";
+}
+
+static bool Listed(const std::wstring& apps, const std::wstring& name) {
     for (size_t start = 0; start < apps.size();) {
         auto end = apps.find(L';', start);
-        if (!_wcsicmp(name, apps.substr(start, end - start).c_str())) return true;
+        if (!_wcsicmp(name.c_str(), apps.substr(start, end - start).c_str())) return true;
         if (end == apps.npos) break;
         start = end + 1;
     }
     return false;
+}
+
+bool Automation::matchesForeground() const {
+    if (apps.empty()) return false;
+    auto name = ExeName(GetForegroundWindow());
+    return !name.empty() && Listed(apps, name);
 }
 
 bool SetShortcuts(HWND window, bool enabled) {
@@ -97,60 +106,145 @@ bool SetShortcuts(HWND window, bool enabled) {
     return !enabled;
 }
 
-struct Editor {
-    Automation& draft;
-    const std::vector<std::wstring>& titles;
+constexpr COLORREF kNight = RGB(18, 25, 37), kField = RGB(35, 46, 65), kHaze = RGB(49, 62, 84);
+constexpr COLORREF kLamp = RGB(248, 193, 143), kText = RGB(247, 245, 241), kMuted = RGB(190, 202, 221);
 
-    void refresh(HWND h) {
-        SendDlgItemMessageW(h, 303, LB_RESETCONTENT, 0, 0);
-        for (auto [minute, index] : draft.daily) {
-            auto row = Clock(minute) + L"     " + titles[index];
-            SendDlgItemMessageW(h, 303, LB_ADDSTRING, 0, LPARAM(row.c_str()));
-        }
+static int Px(HWND h, int v) { return MulDiv(v, GetDpiForWindow(h), 96); }
+
+static void Fill(HDC dc, const RECT& r, COLORREF color) {
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH)));
+}
+
+static void Outline(HDC dc, const RECT& r) {
+    SetDCBrushColor(dc, kLamp);
+    FrameRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH)));
+}
+
+static void Label(HDC dc, const std::wstring& text, RECT r, COLORREF color) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+}
+
+static std::wstring Caption(HWND h) {
+    wchar_t text[256]{};
+    GetWindowTextW(h, text, ARRAYSIZE(text));
+    return text;
+}
+
+// Single-line edits sit inside a taller field so their text is centered.
+static RECT FieldRect(HWND h) {
+    RECT edit, inset{0, 0, 4, 4};
+    GetWindowRect(GetDlgItem(h, 306), &edit);
+    MapWindowPoints(nullptr, h, reinterpret_cast<POINT*>(&edit), 2);
+    MapDialogRect(h, &inset);
+    InflateRect(&edit, inset.right, inset.bottom);
+    return edit;
+}
+
+static void DrawButton(const NMCUSTOMDRAW& d) {
+    HWND h = d.hdr.hwndFrom;
+    RECT r = d.rc;
+    bool hot = (d.uItemState & (CDIS_HOT | CDIS_SELECTED)) != 0;
+    bool focus = (d.uItemState & CDIS_FOCUS) && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    bool save = d.hdr.idFrom == IDOK;
+    Fill(d.hdc, r, save ? (hot ? RGB(255, 214, 177) : kLamp) : hot ? RGB(73, 88, 112) : kHaze);
+    Label(d.hdc, Caption(h), r, save ? kNight : kText);
+    if (focus) {
+        if (d.hdr.idFrom == IDOK) InflateRect(&r, -Px(h, 3), -Px(h, 3)), DrawFocusRect(d.hdc, &r);
+        else Outline(d.hdc, d.rc);
     }
-};
+}
+
+static BOOL CALLBACK AddRunningApp(HWND h, LPARAM param) {
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || !GetWindowTextLengthW(h) ||
+        (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+    if (cloaked) return TRUE;
+    auto& names = *reinterpret_cast<std::vector<std::wstring>*>(param);
+    auto name = ExeName(h);
+    // Explorer owns the desktop, so a rule for it would pause the visible wallpaper.
+    if (!name.empty() && _wcsicmp(name.c_str(), L"explorer.exe") &&
+        std::none_of(names.begin(), names.end(), [&](auto& n) { return !_wcsicmp(n.c_str(), name.c_str()); }))
+        names.push_back(name);
+    return names.size() < 12;
+}
+
+static void PickRunningApp(HWND h) {
+    std::vector<std::wstring> names;
+    EnumWindows(AddRunningApp, LPARAM(&names));
+    if (names.empty()) {
+        MessageBoxW(h, L"Open the app first, then try again.", L"App rules", MB_OK);
+        return;
+    }
+    std::vector<MenuItem> items;
+    for (size_t i = 0; i < names.size(); ++i) items.push_back({int(i) + 1, L"\xECAA", names[i].c_str()});
+    RECT r;
+    GetWindowRect(GetDlgItem(h, 308), &r);
+    int choice = PopupAt({r.left, r.bottom}, L"Running apps", items);
+    if (!choice || !IsWindow(h)) return;
+    HWND edit = GetDlgItem(h, 306);
+    wchar_t text[4096];
+    GetWindowTextW(edit, text, ARRAYSIZE(text));
+    std::wstring apps = text;
+    auto& name = names[choice - 1];
+    if (!Listed(apps, name) && apps.size() + name.size() + 1 < ARRAYSIZE(text)) {
+        if (!apps.empty() && apps.back() != L';') apps += L';';
+        SetWindowTextW(edit, (apps + name).c_str());
+    }
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, WPARAM(-2), -1);
+}
 
 static INT_PTR CALLBACK EditDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
-    if (msg == WM_INITDIALOG) {
+    switch (msg) {
+    case WM_INITDIALOG: {
         SetWindowLongPtrW(h, DWLP_USER, l);
-        auto& editor = *reinterpret_cast<Editor*>(l);
-        for (auto& title : editor.titles)
-            SendDlgItemMessageW(h, 302, CB_ADDSTRING, 0, LPARAM(title.c_str()));
-        SendDlgItemMessageW(h, 302, CB_SETCURSEL, 0, 0);
-        EnableWindow(GetDlgItem(h, 304), !editor.titles.empty());
-        SendDlgItemMessageW(h, 301, EM_SETLIMITTEXT, 5, 0);
-        SetDlgItemTextW(h, 301, L"08:00");
+        BOOL dark = TRUE;
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
         SendDlgItemMessageW(h, 306, EM_SETLIMITTEXT, 4095, 0);
-        SetDlgItemTextW(h, 306, editor.draft.apps.c_str());
-        CheckDlgButton(h, 307, editor.draft.hotkeys ? BST_CHECKED : BST_UNCHECKED);
-        editor.refresh(h);
+        SetDlgItemTextW(h, 306, reinterpret_cast<Automation*>(l)->apps.c_str());
         return TRUE;
     }
-    if (msg != WM_COMMAND) return FALSE;
-    auto ptr = GetWindowLongPtrW(h, DWLP_USER);
-    if (!ptr) return FALSE;
-    auto& editor = *reinterpret_cast<Editor*>(ptr);
-    auto& draft = editor.draft;
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(h, &r);
+        Fill(HDC(w), r, kNight);
+        r = FieldRect(h);
+        Fill(HDC(w), r, kField);
+        if (GetFocus() == GetDlgItem(h, 306)) Outline(HDC(w), r);
+        SetWindowLongPtrW(h, DWLP_MSGRESULT, 1);
+        return TRUE;
+    }
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        COLORREF back = msg == WM_CTLCOLOREDIT ? kField : kNight;
+        SetTextColor(HDC(w), GetDlgCtrlID(HWND(l)) == 311 ? kMuted : kText);
+        SetBkColor(HDC(w), back);
+        SetDCBrushColor(HDC(w), back);
+        return INT_PTR(GetStockObject(DC_BRUSH));
+    }
+    case WM_NOTIFY: {
+        auto& d = *reinterpret_cast<NMCUSTOMDRAW*>(l);
+        if (d.hdr.code != NM_CUSTOMDRAW || d.dwDrawStage != CDDS_PREPAINT) return FALSE;
+        DrawButton(d);
+        SetWindowLongPtrW(h, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+        return TRUE;
+    }
+    case WM_COMMAND: break;
+    default: return FALSE;
+    }
     switch (LOWORD(w)) {
-    case 304: {
-        wchar_t text[6];
-        GetDlgItemTextW(h, 301, text, ARRAYSIZE(text));
-        int minute = Minute(text);
-        auto index = SendDlgItemMessageW(h, 302, CB_GETCURSEL, 0, 0);
-        if (minute < 0 || index == CB_ERR) {
-            MessageBoxW(h, L"Choose a wallpaper and enter a time from 00:00 to 23:59.", L"Daily schedule", MB_ICONWARNING);
-            return TRUE;
+    case 306:
+        if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) {
+            RECT r = FieldRect(h);
+            InvalidateRect(h, &r, TRUE);
         }
-        draft.daily[minute] = size_t(index);
-        editor.refresh(h);
         return TRUE;
-    }
-    case 305: {
-        auto index = SendDlgItemMessageW(h, 303, LB_GETCURSEL, 0, 0);
-        if (index != LB_ERR) draft.daily.erase(std::next(draft.daily.begin(), index));
-        editor.refresh(h);
-        return TRUE;
-    }
+    case 308: PickRunningApp(h); return TRUE;
     case IDOK: {
         wchar_t text[4096];
         GetDlgItemTextW(h, 306, text, ARRAYSIZE(text));
@@ -166,8 +260,7 @@ static INT_PTR CALLBACK EditDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             if (!names.empty()) names += L';';
             names += p;
         }
-        draft.apps = names;
-        draft.hotkeys = IsDlgButtonChecked(h, 307) == BST_CHECKED;
+        reinterpret_cast<Automation*>(GetWindowLongPtrW(h, DWLP_USER))->apps = names;
         EndDialog(h, IDOK);
         return TRUE;
     }
@@ -176,7 +269,6 @@ static INT_PTR CALLBACK EditDialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return FALSE;
 }
 
-bool Automation::edit(HWND owner, const std::vector<std::wstring>& titles) {
-    Editor editor{*this, titles};
-    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), owner, EditDialog, LPARAM(&editor)) == IDOK;
+bool Automation::edit(HWND owner) {
+    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), owner, EditDialog, LPARAM(this)) == IDOK;
 }

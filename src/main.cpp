@@ -2,6 +2,7 @@
 #include "playlist.h"
 #include "automation.h"
 #include <algorithm>
+#include <memory>
 #include <shobjidl.h>
 #include <wrl.h>
 #include <shellapi.h>
@@ -47,6 +48,24 @@ static std::wstring rotationDisplay;
 static Notice g_notice;
 static int g_progress;
 static std::wstring g_optSrc, g_optDst;
+
+struct Backoff {
+    uint64_t next = 0, delay = 1000;
+    bool due(uint64_t now) {
+        if (now < next) return false;
+        next = now + delay;
+        delay = std::min<uint64_t>(delay * 2, 30000);
+        return true;
+    }
+};
+struct FileProbe {
+    HWND notify;
+    std::vector<std::wstring> paths;
+    std::vector<bool> missing;
+};
+static bool g_playerReady = true, g_probing;
+static Backoff g_playerRetry, g_fileRetry;
+static std::vector<std::wstring> g_missing;
 
 static std::wstring ExePath() {
     std::wstring p(32768, 0);
@@ -242,7 +261,9 @@ static void UpdatePause() {
         g_paused = p;
         PlayerSetPaused(p);
     }
-    const wchar_t* status = g_video.empty() ? L"Choose a video or drag it here" : g_error ? g_error : why ? why : L"Playing on your desktop";
+    const wchar_t* status = g_video.empty() ? L"Choose a video or drag it here"
+                            : !g_playerReady ? L"Waiting for the graphics device"
+                            : g_error ? g_error : why ? why : L"Playing on your desktop";
     if (status != g_status) {
         g_status = status;
         PanelRefresh();
@@ -261,8 +282,36 @@ static void Fail(const wchar_t* text) {
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
+static bool Contains(const std::vector<std::wstring>& paths, const std::wstring& path) {
+    return std::any_of(paths.begin(), paths.end(), [&](auto& p) { return SamePath(p, path); });
+}
+
+static void CALLBACK ProbeFiles(PTP_CALLBACK_INSTANCE instance, void* data) {
+    std::unique_ptr<FileProbe> probe(static_cast<FileProbe*>(data));
+    CallbackMayRunLong(instance);
+    for (auto& path : probe->paths)
+        probe->missing.push_back(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+    if (PostMessageW(probe->notify, WM_APP_PROBE, 0, LPARAM(probe.get()))) probe.release();
+}
+
+// Offline drives can block file queries for seconds, so check them on a worker.
+static void StartProbe() {
+    if (g_probing) return;
+    auto probe = std::make_unique<FileProbe>();
+    probe->notify = g_main;
+    if (!g_video.empty()) probe->paths.push_back(g_video);
+    for (auto& d : g_displays)
+        if (!d.path.empty() && !Contains(probe->paths, d.path)) probe->paths.push_back(d.path);
+    std::erase_if(g_missing, [&](auto& path) { return !Contains(probe->paths, path); });
+    if (probe->paths.empty() || !TrySubmitThreadpoolCallback(ProbeFiles, probe.get(), nullptr)) return;
+    probe.release();
+    g_probing = true;
+}
+
 static void OpenVideo() {
     g_error = nullptr;
+    std::erase_if(g_missing, [](auto& path) { return SamePath(path, g_video); });
+    if (!g_playerReady) return;
     if (g_notice != Notice::Working) g_notice = Notice::None;
     if (g_video.empty()) {
         PlayerClose();
@@ -271,16 +320,43 @@ static void OpenVideo() {
     }
     if (GetFileAttributesW(g_video.c_str()) == INVALID_FILE_ATTRIBUTES) {
         PlayerClose();
+        g_missing.push_back(g_video);
+        g_fileRetry = {};
         Fail(L"This video was moved or deleted. Choose another one.");
     } else if (!PlayerOpen(g_video))
         Fail(L"This video can't be opened. Choose another one.");
 }
 
+// Reopen only files that were missing. Unsupported videos must not retry forever.
+static void OnProbe(const FileProbe& probe) {
+    g_probing = false;
+    bool found = false, reopen = false;
+    for (size_t i = 0; i < probe.paths.size(); ++i) {
+        auto& path = probe.paths[i];
+        bool known = Contains(g_missing, path);
+        if (probe.missing[i]) {
+            if (known) continue;
+            if (g_missing.empty()) g_fileRetry = {};
+            g_missing.push_back(path);
+        } else if (known) {
+            std::erase_if(g_missing, [&](auto& p) { return SamePath(p, path); });
+            found = true;
+            reopen |= SamePath(path, g_video);
+        }
+    }
+    if (!found) return;
+    if (g_missing.empty()) g_error = nullptr;
+    if (reopen) OpenVideo();
+    PlayerSyncDisplays();
+    UpdatePause();
+    PanelRefresh();
+}
+
 HWND GetMainWindow() { return g_main; }
 
 AppState GetAppState() {
-    return {PreviewPath(), g_library, g_status, !g_paused && !g_error && !g_video.empty(), g_userPaused, g_batteryPause,
-            g_coveredPause, StartupEnabled(), g_screen > 1 && g_notice != Notice::Working ? Notice::None : g_notice, g_progress};
+    return {PreviewPath(), g_library, g_status, !g_paused && g_playerReady && !g_error && !g_video.empty(), g_userPaused, g_batteryPause,
+            g_coveredPause, StartupEnabled(), automation.hotkeys, g_screen > 1 && g_notice != Notice::Working ? Notice::None : g_notice, g_progress};
 }
 
 static void ApplyVideo(const std::wstring& path, size_t target, bool automatic) {
@@ -340,22 +416,62 @@ static bool Advance(size_t target) {
     return true;
 }
 
+static bool SaveAutomation(Automation draft) {
+    if (!draft.save(g_ini)) {
+        MessageBoxW(PanelWindow(), L"Could not save automation settings.", kName, MB_ICONWARNING);
+        return false;
+    }
+    automation = std::move(draft);
+    return true;
+}
+
 static void EditAutomation() {
     if (!PanelWindow() || PanelBusy()) return;
     auto draft = automation;
-    if (!draft.edit(PanelWindow(), g_titles)) return;
-    if (draft.hotkeys != automation.hotkeys && !SetShortcuts(g_main, draft.hotkeys)) {
-        draft.hotkeys = false;
+    if (draft.edit(PanelWindow()) && SaveAutomation(std::move(draft))) UpdatePause();
+}
+
+static void ToggleHotkeys() {
+    auto draft = automation;
+    draft.hotkeys = !draft.hotkeys;
+    if (!SetShortcuts(g_main, draft.hotkeys))
         MessageBoxW(PanelWindow(), L"Another app may be using these shortcuts. Global hotkeys remain off.", kName, MB_ICONWARNING);
+    else if (!SaveAutomation(std::move(draft))) SetShortcuts(g_main, automation.hotkeys);
+}
+
+std::wstring ScheduleLabel(size_t i) {
+    std::wstring label;
+    int more = 0;
+    for (auto [minute, index] : automation.daily) {
+        if (index != i) continue;
+        if (label.empty()) label = L"Daily at " + Clock(minute);
+        else ++more;
     }
-    if (!draft.save(g_ini)) {
-        if (draft.hotkeys != automation.hotkeys) SetShortcuts(g_main, automation.hotkeys);
-        MessageBoxW(PanelWindow(), L"Could not save automation settings.", kName, MB_ICONWARNING);
-        return;
+    if (more) label += L" (+" + std::to_wstring(more) + L")";
+    return label.empty() ? L"Schedule daily" : label;
+}
+
+// Every hour is offered. Other times from existing settings stay listed.
+void ScheduleMenu(size_t i, POINT point) {
+    if (i >= g_library.size()) return;
+    auto path = g_library[i];
+    std::map<int, std::wstring> times;
+    for (int hour = 0; hour < 24; ++hour) times[hour * 60] = Clock(hour * 60);
+    for (auto [minute, index] : automation.daily) times[minute] = Clock(minute) + L"   " + g_titles[index];
+    std::vector<MenuItem> items;
+    for (auto& [minute, text] : times) {
+        auto slot = automation.daily.find(minute);
+        bool mine = slot != automation.daily.end() && slot->second == i;
+        items.push_back({minute + 1, mine ? L"\xE73E" : L"", text.c_str()});
     }
-    if (draft.daily != automation.daily) draft.resetSchedule();
-    automation = std::move(draft);
-    UpdatePause();
+    int choice = PopupAt(point, L"Show daily on all displays", items);
+    if (!choice || !PanelWindow() || i >= g_library.size() || g_library[i] != path) return;
+    auto draft = automation;
+    auto [slot, added] = draft.daily.try_emplace(choice - 1, i);
+    if (!added && slot->second == i) draft.daily.erase(slot);
+    else slot->second = i;
+    draft.resetSchedule();
+    SaveAutomation(std::move(draft));
 }
 
 static void RunSchedule() {
@@ -377,8 +493,8 @@ void PlaylistMenu(POINT point) {
     auto title = (rotation.picks.empty() ? L"Library (" : L"Playlist (") + std::to_wstring(count) + L")";
     auto interval = L"Every " + std::to_wstring(rotation.minutes) + (rotation.minutes == 1 ? L" minute" : L" minutes");
     auto target = RotationTarget();
-    std::wstring toggle = !rotation.enabled ? L"Auto change" : !target ? L"On all displays" :
-        target == SIZE_MAX ? L"Display offline" : L"On " + g_displays[target - 1].name;
+    std::wstring toggle = !rotation.enabled ? L"Auto change" : !target ? L"Auto change: all displays" :
+        target == SIZE_MAX ? L"Auto change: offline" : L"Auto change: " + g_displays[target - 1].name;
     std::vector<MenuItem> items{
         {1, L"\xE893", L"Next wallpaper"},
         {2, rotation.enabled ? L"\xE73E" : L"\xE823", toggle.c_str()},
@@ -682,14 +798,18 @@ static void EnsureWallpaper() {
     } else {
         FitWallpaperWindow(g_wall);
     }
-    if (PlayerDeviceLost()) {
+    if (g_playerReady) {
+        if (!PlayerDeviceLost()) return;
+        g_playerReady = false;
+        g_playerRetry = {};
         PlayerShutdown();
-        if (PlayerInit(g_main)) {
-            PlayerAttach(g_wall);
-            OpenVideo();
-            PlayerSyncDisplays();
-        }
     }
+    if (!g_playerRetry.due(GetTickCount64()) || !PlayerInit(g_main)) return;
+    g_playerReady = true;
+    PlayerAttach(g_wall);
+    OpenVideo();
+    PlayerSyncDisplays();
+    PanelRefresh();
 }
 
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -712,6 +832,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_TIMER: {
         if (w != kTimer) return 0;
         EnsureWallpaper();
+        if (!g_missing.empty() && !g_probing && g_fileRetry.due(GetTickCount64())) StartProbe();
         if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
         bool defer = g_covered || g_picking || g_notice == Notice::Working || PanelBusy();
@@ -751,9 +872,13 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         OnOptimize(w);
         return 0;
     case WM_APP_MEDIA:
-        if (!PlayerOnEvent(w, l) && !PlayerDeviceLost())
+        if (!PlayerOnEvent(w, l) && !PlayerDeviceLost()) {
             Fail(L"This video can't be played. Try an H.264 MP4.");
-        else CheckSize();
+            StartProbe();
+        } else CheckSize();
+        return 0;
+    case WM_APP_PROBE:
+        OnProbe(*std::unique_ptr<FileProbe>(reinterpret_cast<FileProbe*>(l)));
         return 0;
     case WM_APP_TRAY:
         if (l == WM_LBUTTONUP) PanelShow();
@@ -767,6 +892,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         case ID_PAUSE: g_userPaused = !g_userPaused; UpdatePause(); PanelRefresh(); break;
         case ID_BATTERY: g_batteryPause = !g_batteryPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
         case ID_COVERED: g_coveredPause = !g_coveredPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;
+        case ID_HOTKEYS: ToggleHotkeys(); PanelRefresh(); break;
         case ID_AUTOMATION: EditAutomation(); break;
         case ID_AUTOUPDATE: ToggleUpdates(g_ini); break;
         case ID_UPDATE: CheckUpdate(); break;

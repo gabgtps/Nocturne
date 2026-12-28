@@ -11,7 +11,7 @@ struct Automation {
 
     void load(const std::wstring& ini, size_t count);
     bool save(const std::wstring& ini) const;
-    bool edit(HWND owner, const std::vector<std::wstring>& titles);
+    bool edit(HWND owner);
     bool matchesForeground() const;
     void remove(size_t index);
     size_t due(const SYSTEMTIME& time);
@@ -22,4 +22,5 @@ private:
     uint64_t applied = UINT64_MAX;
 };
 
+std::wstring Clock(int minute);
 bool SetShortcuts(HWND window, bool enabled);

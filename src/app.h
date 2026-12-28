@@ -11,9 +11,10 @@ constexpr UINT WM_APP_FRAME = WM_APP + 4;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_MEDIA = WM_APP + 2;     // wParam: media event, lParam: player generation
 constexpr UINT WM_APP_OPTIMIZE = WM_APP + 3;
+constexpr UINT WM_APP_PROBE = WM_APP + 5;     // lParam: owned file probe result
 enum { OPT_DONE = 1000, OPT_FAILED };
 
-enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE, ID_DISPLAY, ID_FIT, ID_FPS, ID_PLAYLIST, ID_AUTOMATION, ID_NEXT };
+enum { ID_OPEN = 101, ID_ADD, ID_PAUSE, ID_BATTERY, ID_COVERED, ID_STARTUP, ID_EXIT, ID_OPTIMIZE, ID_AUTOUPDATE, ID_UPDATE, ID_DISPLAY, ID_FIT, ID_FPS, ID_PLAYLIST, ID_AUTOMATION, ID_NEXT, ID_HOTKEYS };
 enum { ID_ITEM = 1000, ID_REMOVE = 5000 };
 
 enum class Notice { None, Oversize, Working, Failed };
@@ -21,7 +22,7 @@ struct AppState {
     const std::wstring& video;
     const std::vector<std::wstring>& library;
     const wchar_t* status;
-    bool playing, userPaused, pauseBattery, pauseCovered, startup;
+    bool playing, userPaused, pauseBattery, pauseCovered, startup, hotkeys;
     Notice notice;
     int progress;
 };
@@ -56,6 +57,8 @@ int FrameLimit();
 std::wstring DisplayLabel(int id);
 void DisplayMenu(int id, POINT point);
 void PlaylistMenu(POINT point);
+void ScheduleMenu(size_t i, POINT point);
+std::wstring ScheduleLabel(size_t i);
 bool PlaylistContains(size_t i);
 void TogglePlaylistItem(size_t i);
 bool PanelBusy();

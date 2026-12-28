@@ -24,6 +24,7 @@ constexpr int kW = 860, kH = 560, kPad = 32, kSheet = 336;
 constexpr int kTileW = 144, kTileH = 81, kTileGap = 14, kRing = 5;
 constexpr int kStripY = kH - 28 - kTileH - kRing;
 enum { ID_GEAR = 201, ID_MIN, ID_CLOSE, ID_TITLE, ID_EDIT };
+constexpr int kSheetIds[]{ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_HOTKEYS, ID_AUTOMATION, ID_UPDATE, ID_EXIT};
 
 constexpr COLORREF kNight = RGB(18, 25, 37), kHaze = RGB(49, 62, 84), kMenu = RGB(27, 36, 51);
 constexpr COLORREF kLamp = RGB(248, 193, 143), kText = RGB(247, 245, 241), kMuted = RGB(190, 202, 221);
@@ -308,19 +309,21 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     int id = GetDlgCtrlID(h);
     wchar_t label[MAX_PATH];
     GetWindowTextW(h, label, MAX_PATH);
-    bool toggle = id == ID_COVERED || id == ID_BATTERY || id == ID_STARTUP || id == ID_AUTOUPDATE;
-    bool on = id == ID_COVERED ? st.pauseCovered : id == ID_BATTERY ? st.pauseBattery : id == ID_AUTOUPDATE ? AutoUpdates() : st.startup;
+    bool toggle = id == ID_COVERED || id == ID_BATTERY || id == ID_STARTUP || id == ID_AUTOUPDATE || id == ID_HOTKEYS;
+    bool on = id == ID_COVERED ? st.pauseCovered : id == ID_BATTERY ? st.pauseBattery : id == ID_AUTOUPDATE ? AutoUpdates() : id == ID_HOTKEYS ? st.hotkeys : st.startup;
     bool frame = id == ID_GEAR || id == ID_MIN || id == ID_CLOSE;
     bool down = (SendMessageW(h, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0, hot = g_hot == h || down;
     const std::wstring* path = id >= ID_ITEM && size_t(id - ID_ITEM) < st.library.size() ? &st.library[id - ID_ITEM] : nullptr;
     Gdiplus::RectF r = F(rc);
     float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+    bool focus = GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
     float rad = float(S(path || id == ID_ADD ? 8 : 6));
-    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE) rad = r.Height / 2;
+    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE || id == ID_AUTOMATION) rad = r.Height / 2;
 
     if (path) {
         if (rc.right < 0 || rc.left >= S(kW)) return;
-        if (HBITMAP t = Thumb(*path)) {
+        HBITMAP t = Thumb(*path);
+        if (t) {
             Gdiplus::Bitmap img(t, nullptr);
             DrawCover(g, &img, r, rad);
         } else {
@@ -329,6 +332,14 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
             Text(g, label, in, *g_fSmall, C(kText), Gdiplus::StringAlignmentCenter);
         }
         if (hot && *path != st.video) FillRound(g, r, rad, C(kText, down ? 20 : 45));
+        if (t && (hot || focus)) {
+            Gdiplus::GraphicsPath shape;
+            RoundPath(shape, r, rad);
+            Gdiplus::LinearGradientBrush scrim(r, C(kNight, 0), C(kNight, 255), Gdiplus::LinearGradientModeVertical);
+            scrim.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+            g.FillPath(&scrim, &shape);
+            Text(g, label, {rc.left + S(10), rc.bottom - S(26), rc.right - S(10), rc.bottom - S(4)}, *g_fSmall, C(kText));
+        }
         if (PlaylistContains(id - ID_ITEM)) {
             auto badge = Box(0, 0, 20, 20);
             OffsetRect(&badge, rc.right - S(25), rc.top + S(5));
@@ -391,7 +402,6 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
         Text(g, label, rc, *g_fSmall, C(kText), Gdiplus::StringAlignmentCenter);
     }
 
-    bool focus = GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
     bool current = path && *path == st.video;
     if (current || focus) {
         float o = path || id == ID_ADD || id == ID_PAUSE ? float(S(3)) : 0;
@@ -417,6 +427,14 @@ static void PaintEdit(Gdiplus::Graphics& g, RECT r) {
     Text(g, s, r, *g_fTitle, C(kText));
     g.FillRectangle(&rule, float(r.left), float(r.bottom - S(2)), std::max(TextWidth(s, *g_fTitle), float(S(160))), S(3) / 2.0f);
 }
+
+// Keep Add beside the last tile until the strip fills, then pin it to the edge.
+static int AddLeft(float slide) {
+    int n = int(g_shown.size());
+    int pinned = S(kW - kPad - 48) - int(S(kSheet - kPad + 16) * slide);
+    return n ? std::min(S(kPad) + n * S(kTileW + kTileGap), pinned) : S(kPad);
+}
+static int StripRight(float slide) { return AddLeft(slide) - S(kTileGap - kRing); }
 
 static void PaintOverlay(Gdiplus::Graphics& g) {
     AppState st = GetAppState();
@@ -454,9 +472,13 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
     GetWindowRect(g_strip, &strip);
     MapWindowPoints(nullptr, g_panel, reinterpret_cast<POINT*>(&strip), 2);
     float edge = S(kW) - S(kSheet) * g_slide;
-    g.SetClip(Gdiplus::RectF(float(strip.left), 0, edge - strip.left, float(S(kH))));
+    g.SetClip(Gdiplus::RectF(float(strip.left), 0, float(StripRight(g_slide) - strip.left), float(S(kH))));
     for (HWND b = GetWindow(g_strip, GW_CHILD); b; b = GetWindow(b, GW_HWNDNEXT)) PaintButton(g, b, st);
+    g.SetClip(Gdiplus::RectF(0, 0, edge, float(S(kH))));
     if (!empty) PaintButton(g, GetDlgItem(g_panel, ID_PAUSE), st, true);
+    g.TranslateTransform(float(AddLeft(g_slide) - AddLeft(g_sheet ? 1.0f : 0.0f)), 0);
+    PaintButton(g, GetDlgItem(g_panel, ID_ADD), st);
+    g.ResetTransform();
     g.ResetClip();
     for (int id : {int(ID_TITLE), int(ID_OPTIMIZE)}) PaintButton(g, GetDlgItem(g_panel, id), st);
 
@@ -466,11 +488,11 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
         g.FillRectangle(&b, F(Box(kW - kSheet, 0, kSheet, kH)));
         int ax = kW - kSheet + 28;
         Text(g, L"Settings", Box(ax, 70, 240, 54), *g_fTitle, C(kText));
-        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 381, 280, 26), *g_fHead, C(kText));
-        Text(g, L"Updates from GitHub Releases", Box(ax, 407, 280, 20), *g_fSmall, C(kMuted));
+        Text(g, L"Ctrl+Alt+P pause, Ctrl+Alt+N next", Box(ax, 319, 280, 18), *g_fSmall, C(kMuted));
+        Text(g, L"Nocturne " NOCTURNE_VERSION, Box(ax, 398, 280, 22), *g_fBody, C(kText));
         Text(g, L"Closing this window keeps", Box(ax, kH - 78, 190, 20), *g_fSmall, C(kMuted));
         Text(g, L"your wallpaper on.", Box(ax, kH - 58, 190, 20), *g_fSmall, C(kMuted));
-        for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) PaintButton(g, GetDlgItem(g_panel, id), st, true);
+        for (int id : kSheetIds) PaintButton(g, GetDlgItem(g_panel, id), st, true);
         g.ResetTransform();
     }
     for (int id : {ID_DISPLAY, ID_FIT, ID_FPS, ID_PLAYLIST}) PaintButton(g, GetDlgItem(g_panel, id), st);
@@ -498,17 +520,19 @@ static void Redraw() {
     if (g_panel && !g_panelClock) RedrawWindow(g_panel, nullptr, nullptr, RDW_INTERNALPAINT | RDW_NOCHILDREN);
 }
 
-static int StripWidth() { return S(g_sheet ? kW - kSheet - kPad + kRing : kW - kPad + kRing); }
+static int StripWidth() { return std::max(0, StripRight(g_sheet ? 1.0f : 0.0f) - S(kPad - kRing)); }
 
 static void PlaceTiles() {
     int step = S(kTileW + kTileGap), n = int(g_shown.size());
     int addW = n ? 48 : 126, addH = n ? 48 : 40;
-    int total = n * step + S(addW + 2 * kRing + (g_sheet ? 0 : kPad));
+    int total = n * step - S(kTileGap) + S(2 * kRing);
     g_scroll = std::clamp(g_scroll, 0, std::max(0, total - StripWidth()));
-    for (int i = 0; i <= n; i++)
-        SetWindowPos(GetDlgItem(g_strip, i < n ? ID_ITEM + i : ID_ADD), i < n ? nullptr : HWND_BOTTOM, S(kRing) + i * step - g_scroll,
-                     S(kRing + (i < n ? 0 : (kTileH - addH) / 2)), S(i < n ? kTileW : addW), S(i < n ? kTileH : addH),
-                     (i < n ? SWP_NOZORDER : 0) | SWP_NOACTIVATE);
+    SetWindowPos(g_strip, nullptr, S(kPad - kRing), S(kStripY - kRing), StripWidth(), S(kTileH + 2 * kRing), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(GetDlgItem(g_panel, ID_ADD), nullptr, AddLeft(g_sheet ? 1.0f : 0.0f), S(kStripY + (kTileH - addH) / 2), S(addW), S(addH),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    for (int i = 0; i < n; i++)
+        SetWindowPos(GetDlgItem(g_strip, ID_ITEM + i), nullptr, S(kRing) + i * step - g_scroll, S(kRing), S(kTileW), S(kTileH),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     Redraw();
 }
 
@@ -555,6 +579,14 @@ static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR,
     return r;
 }
 
+static void ConfirmRemove(POINT p, int index) {
+    if (size_t(index) >= g_shown.size()) return;
+    auto path = g_shown[index];
+    int choice = PopupAt(p, L"Remove this video?", {{1, L"\xE74D", L"Remove, keep the file"}, {2, L"\xE711", L"Cancel"}});
+    if (choice == 1 && g_panel && size_t(index) < g_shown.size() && g_shown[index] == path)
+        PostMessageW(GetMainWindow(), WM_COMMAND, index + ID_REMOVE, 0);
+}
+
 static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     int id = GetDlgCtrlID(h);
     switch (msg) {
@@ -592,7 +624,12 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
         Redraw();
         break;
     case WM_KEYDOWN:
-        if (w == VK_DELETE && id >= ID_ITEM) PostMessageW(GetMainWindow(), WM_COMMAND, id - ID_ITEM + ID_REMOVE, 0);
+        if (w == VK_DELETE && id >= ID_ITEM) {
+            RECT r;
+            GetWindowRect(h, &r);
+            ConfirmRemove({r.left, r.bottom}, id - ID_ITEM);
+            return 0;
+        }
         break;
     case WM_CONTEXTMENU:
         if (id >= ID_ITEM && size_t(id - ID_ITEM) < g_shown.size()) {
@@ -602,9 +639,11 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
             if (p.x == -1) p = {r.left, r.bottom};
             std::wstring path = g_shown[id - ID_ITEM];
             bool included = PlaylistContains(id - ID_ITEM);
-            int c = PopupAt(p, TitleOf(path), {{4, included ? L"\xE73E" : L"\xE710", included ? L"Remove from playlist" : L"Add to playlist"}, {3, L"\xE70F", L"Rename"}, {1, L"\xE838", L"Show in folder"}, {0, nullptr, nullptr}, {2, L"\xE74D", L"Remove from library"}});
+            auto schedule = ScheduleLabel(id - ID_ITEM);
+            int c = PopupAt(p, TitleOf(path), {{4, included ? L"\xE73E" : L"\xE710", included ? L"Remove from playlist" : L"Add to playlist"}, {5, L"\xE823", schedule.c_str()}, {3, L"\xE70F", L"Rename"}, {1, L"\xE838", L"Show in folder"}, {0, nullptr, nullptr}, {2, L"\xE74D", L"Remove from library"}});
             if (!g_panel) return 0;
             if (c == 4) TogglePlaylistItem(id - ID_ITEM);
+            if (c == 5) ScheduleMenu(id - ID_ITEM, p);
             if (c == 1) {
                 std::wstring arg = L"/select,\"" + path + L"\"";
                 ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
@@ -614,7 +653,7 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
                 SendMessageW(GetMainWindow(), WM_COMMAND, id, 0);
                 BeginRename();
             }
-            if (c == 2) PostMessageW(GetMainWindow(), WM_COMMAND, id - ID_ITEM + ID_REMOVE, 0);
+            if (c == 2) ConfirmRemove(p, id - ID_ITEM);
         }
         return 0;
     }
@@ -636,7 +675,6 @@ static void Layout() {
     int sx = kW - kSheet + 18, sw = kSheet - 36;
     Place(ID_PAUSE, kW - kPad - 56, kStripY - 70, 56, 56);
     Place(ID_OPTIMIZE, kPad + 240, kStripY - 45, 108, 30);
-    SetWindowPos(g_strip, nullptr, S(kPad - kRing), S(kStripY - kRing), StripWidth(), S(kTileH + 2 * kRing), SWP_NOZORDER | SWP_NOACTIVATE);
     Place(ID_DISPLAY, kPad, 12, 148, 36);
     Place(ID_FIT, kPad + 156, 12, 116, 36);
     Place(ID_FPS, kPad + 280, 12, 148, 36);
@@ -644,12 +682,13 @@ static void Layout() {
     Place(ID_GEAR, kW - 138, 12, 38, 34);
     Place(ID_MIN, kW - 96, 12, 38, 34);
     Place(ID_CLOSE, kW - 54, 12, 38, 34);
-    Place(ID_COVERED, sx, 146, sw, 44);
-    Place(ID_BATTERY, sx, 194, sw, 44);
-    Place(ID_STARTUP, sx, 242, sw, 44);
-    Place(ID_AUTOUPDATE, sx, 290, sw, 44);
-    Place(ID_AUTOMATION, kW - kSheet + 28, 338, kSheet - 56, 34);
-    Place(ID_UPDATE, kW - kSheet + 28, 434, kSheet - 56, 36);
+    Place(ID_COVERED, sx, 126, sw, 38);
+    Place(ID_BATTERY, sx, 164, sw, 38);
+    Place(ID_STARTUP, sx, 202, sw, 38);
+    Place(ID_AUTOUPDATE, sx, 240, sw, 38);
+    Place(ID_HOTKEYS, sx, 278, sw, 38);
+    Place(ID_AUTOMATION, kW - kSheet + 28, 348, kSheet - 56, 34);
+    Place(ID_UPDATE, kW - kSheet + 28, 424, kSheet - 56, 34);
     Place(ID_EXIT, kW - 28 - 76, kH - 75, 76, 34);
     PlaceTitle();
     PlaceTiles();
@@ -730,8 +769,7 @@ static void ShowSheet(bool show) {
     } else {
         g_slide = show ? 1.0f : 0.0f;
     }
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
-    SetWindowPos(g_strip, nullptr, 0, 0, StripWidth(), S(kTileH + 2 * kRing), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    for (int id : kSheetIds) ShowWindow(GetDlgItem(g_panel, id), show ? SW_SHOWNA : SW_HIDE);
     PlaceTiles();
     PlaceTitle();
     ShowWindow(GetDlgItem(g_panel, ID_PAUSE), show || g_current.empty() ? SW_HIDE : SW_SHOWNA);
@@ -887,9 +925,14 @@ static struct Popup {
     int paintedHot;
 } g_pop;
 static bool PopupOpen() { return g_pop.wnd != nullptr; }
-constexpr int kPopW = 236, kPopRow = 36, kPopSep = 13, kPopHead = 40, kPopPad = 6, kPopEdge = 14;
+constexpr int kPopW = 256, kPopRow = 36, kPopSep = 13, kPopHead = 40, kPopPad = 6, kPopEdge = 14;
+
+// Long menus use two columns and have no separators.
+static size_t PopSplit() { return g_pop.items.size() > 14 ? (g_pop.items.size() + 1) / 2 : 0; }
 
 static RECT PopRow(size_t i) {
+    if (auto split = PopSplit()) return Box(kPopEdge + kPopPad + int(i / split) * (kPopW - 2 * kPopPad),
+        kPopEdge + kPopHead + int(i % split) * kPopRow, kPopW - 2 * kPopPad, kPopRow);
     int y = kPopEdge + kPopHead;
     for (size_t k = 0; k < i; k++) y += g_pop.items[k].id ? kPopRow : kPopSep;
     return Box(kPopEdge + kPopPad, y, kPopW - 2 * kPopPad, g_pop.items[i].id ? kPopRow : kPopSep);
@@ -906,7 +949,8 @@ static void PaintPopup() {
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        Gdiplus::RectF card = F(Box(kPopEdge, kPopEdge, kPopW, 0));
+        Gdiplus::RectF card = F(Box(kPopEdge, kPopEdge, 0, 0));
+        card.Width = float(g_pop.w - 2 * S(kPopEdge));
         card.Height = float(g_pop.h - 2 * S(kPopEdge));
         for (int i = kPopEdge - 2; i > 0; i -= 2) {
             Gdiplus::RectF r = card;
@@ -919,7 +963,7 @@ static void PaintPopup() {
         RoundPath(line, card, float(S(10)));
         Gdiplus::Pen pen(C(kText, 24), 1);
         g.DrawPath(&pen, &line);
-        Text(g, g_pop.head, Box(kPopEdge + 18, kPopEdge + 6, kPopW - 36, kPopHead - 8), *g_fHead, C(kText));
+        Text(g, g_pop.head, Box(kPopEdge + 18, kPopEdge + 6, (PopSplit() ? 2 : 1) * kPopW - 36, kPopHead - 8), *g_fHead, C(kText));
         for (size_t i = 0; i < g_pop.items.size(); i++) {
             RECT r = PopRow(i);
             const MenuItem& m = g_pop.items[i];
@@ -1007,8 +1051,9 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
     g_pop.head = head;
     g_pop.items = items;
     g_pop.hot = -1;
+    HWND owner = g_panel && !IsWindowEnabled(g_panel) ? GetLastActivePopup(g_panel) : g_panel;
     g_pop.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Nocturne", WS_POPUP, p.x, p.y, 1, 1,
-                                g_panel, nullptr, inst, nullptr);
+                                owner, nullptr, inst, nullptr);
     if (g_pop.wnd) {
         if (!g_panel) {
             g_dpi = GetDpiForWindow(g_pop.wnd);
@@ -1016,7 +1061,9 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
         }
         int body = 0;
         for (auto& m : items) body += m.id ? kPopRow : kPopSep;
-        g_pop.w = S(kPopW + 2 * kPopEdge);
+        auto split = PopSplit();
+        if (split) body = int(split) * kPopRow;
+        g_pop.w = S((split ? 2 * (kPopW - kPopPad) : kPopW) + 2 * kPopEdge);
         g_pop.h = S(kPopHead + body + kPopPad + 2 * kPopEdge);
         MONITORINFO mi{sizeof mi};
         GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
@@ -1059,7 +1106,7 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
         DeleteObject(g_pop.bitmap);
         DeleteDC(g_pop.dc);
         HWND gone = g_pop.wnd;
-        if (g_panel && g_pop.picked) SetForegroundWindow(g_panel);
+        if (g_panel && g_pop.picked) SetForegroundWindow(owner);
         if (IsWindow(gone)) DestroyWindow(gone);
         if (!g_panel) FreeFonts();
     }
@@ -1161,12 +1208,13 @@ void PanelShow() {
     AddButton(g_panel, ID_OPTIMIZE, L"");
     g_strip = CreateWindowExW(WS_EX_CONTROLPARENT, L"NocturneStrip", L"Library", WS_CHILD | WS_VISIBLE,
                               0, 0, 0, 0, g_panel, nullptr, inst, nullptr);
-    AddButton(g_strip, ID_ADD, L"Add video");
+    AddButton(g_panel, ID_ADD, L"Add video");
     AddButton(g_panel, ID_COVERED, L"Pause when apps cover the screen");
     AddButton(g_panel, ID_BATTERY, L"Pause on battery");
     AddButton(g_panel, ID_STARTUP, L"Start with Windows");
     AddButton(g_panel, ID_AUTOUPDATE, L"Check daily for updates");
-    AddButton(g_panel, ID_AUTOMATION, L"Automation and hotkeys");
+    AddButton(g_panel, ID_HOTKEYS, L"Global hotkeys");
+    AddButton(g_panel, ID_AUTOMATION, L"Pause for specific apps");
     AddButton(g_panel, ID_UPDATE, UpdateLabel());
     AddButton(g_panel, ID_EXIT, L"Quit");
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_panel, HMENU(INT_PTR(ID_EDIT)), inst, nullptr);
@@ -1177,7 +1225,7 @@ void PanelShow() {
     AddButton(g_panel, ID_GEAR, L"Settings");
     AddButton(g_panel, ID_MIN, L"Minimize");
     AddButton(g_panel, ID_CLOSE, L"Close");
-    for (int id : {ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_AUTOMATION, ID_UPDATE, ID_EXIT}) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
+    for (int id : kSheetIds) ShowWindow(GetDlgItem(g_panel, id), SW_HIDE);
     FitWindow();
     PanelRefresh();
 
@@ -1187,5 +1235,5 @@ void PanelShow() {
     SetWindowPos(g_panel, nullptr, x, std::max(y, int(a.top)), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     ShowWindow(g_panel, SW_SHOW);
     SetForegroundWindow(g_panel);
-    SetFocus(GetAppState().video.empty() ? GetDlgItem(g_strip, ID_ADD) : GetDlgItem(g_panel, ID_PAUSE));
+    SetFocus(GetAppState().video.empty() ? GetDlgItem(g_panel, ID_ADD) : GetDlgItem(g_panel, ID_PAUSE));
 }

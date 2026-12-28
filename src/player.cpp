@@ -43,6 +43,7 @@ static HWND g_notify;
 static HWND g_wall;
 static LONG g_gen;
 static bool g_paused;
+static bool g_mfStarted;
 static bool g_ready, g_prepared;
 static std::wstring g_preload;
 static UINT_PTR g_preloadTimer;
@@ -262,25 +263,30 @@ void PlayerSetPreview(HWND wnd, SIZE size) {
 bool PlayerInit(HWND notify) {
     g_notify = notify;
     if (FAILED(MFStartup(MF_VERSION))) return false;
+    g_mfStarted = true;
     frameTimer = CreateThreadpoolTimer([](PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) {
         PostMessageW(g_notify, WM_APP_FRAME, 0, 0);
     }, nullptr, nullptr);
-    if (!frameTimer) { MFShutdown(); return false; }
+    if (!frameTimer) { PlayerShutdown(); return false; }
     g_retireWork = CreateThreadpoolWork(RetireEngine, nullptr, nullptr);
 
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
-                                 D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr)))
+                                 D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr))) {
+        PlayerShutdown();
         return false;
+    }
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(g_d3d.As(&mt))) mt->SetMultithreadProtected(TRUE);
 
     UINT token;
     ComPtr<IDXGIDevice> dxgi;
-    return SUCCEEDED(MFCreateDXGIDeviceManager(&token, &g_manager)) &&
-           SUCCEEDED(g_manager->ResetDevice(g_d3d.Get(), token)) &&
-           SUCCEEDED(g_d3d.As(&dxgi)) &&
-           SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&g_dcomp)));
+    if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &g_manager)) &&
+        SUCCEEDED(g_manager->ResetDevice(g_d3d.Get(), token)) &&
+        SUCCEEDED(g_d3d.As(&dxgi)) &&
+        SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&g_dcomp)))) return true;
+    PlayerShutdown();
+    return false;
 }
 
 bool PlayerAttach(HWND wall) {
@@ -331,6 +337,7 @@ static bool CreateEngine(ComPtr<IMFMediaEngineEx>& result, LONG generation) {
 }
 
 void PlayerPrepare() {
+    if (!g_dcomp) return;
     if (!g_engine) g_prepared = CreateEngine(g_engine, g_gen);
     if (!FrameLimit()) startup::Start({}, g_notify, g_gen);
 }
@@ -375,6 +382,7 @@ static void CALLBACK BeginSource(HWND, UINT, UINT_PTR timer, DWORD) {
 }
 
 bool PlayerOpen(const std::wstring& path) {
+    if (!g_dcomp) return false;
     if (g_sourceTimer == kPlaybackSource) PlayerClose();
     else CancelPendingSource();
     if (g_preload.empty() && !g_prepared && g_engine) CloseEngine(true);
@@ -395,7 +403,7 @@ void PlayerCancelPreload() {
 }
 
 void PlayerPreload(const std::wstring& path) {
-    if (path.empty() || path == g_preload || (g_engine && !g_prepared && g_preload.empty())) return;
+    if (!g_dcomp || path.empty() || path == g_preload || (g_engine && !g_prepared && g_preload.empty())) return;
     PlayerCancelPreload();
     PlayerPrepare();
     g_pendingSource = path;
@@ -675,6 +683,7 @@ bool PlayerDeviceLost() {
 }
 
 void PlayerShutdown() {
+    if (!g_mfStarted) return;
     if (frameTimer) {
         SetThreadpoolTimer(frameTimer, nullptr, 0, 0);
         WaitForThreadpoolTimerCallbacks(frameTimer, TRUE);
@@ -702,4 +711,5 @@ void PlayerShutdown() {
     g_manager.Reset();
     g_d3d.Reset();
     MFShutdown();
+    g_mfStarted = false;
 }
