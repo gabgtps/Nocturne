@@ -17,7 +17,7 @@ static UINT g_taskbarCreated, g_showMsg;
 static NOTIFYICONDATAW g_tray{sizeof g_tray};
 static std::wstring g_ini, g_video;
 static std::vector<Display> g_displays;
-static size_t g_screen; // 0 targets all displays, otherwise one-based.
+static size_t g_screen; // Zero targets all displays.
 static Fit g_fit;
 static int g_fps;
 static constexpr const wchar_t* modes[]{L"Fill", L"Fit", L"Stretch", L"Center"};
@@ -36,12 +36,12 @@ int FrameLimit() { return g_fps; }
 static bool g_userPaused, g_locked, g_displayOff, g_picking;
 static bool g_batteryPause = true;
 static bool g_coveredPause = true;
-static bool g_paused;
+static bool g_paused, g_covered;
 static const wchar_t* g_status = L"";
 static const wchar_t* g_error;
-static std::vector<std::wstring> g_library, g_titles;  // g_titles sejajar dengan g_library
+static std::vector<std::wstring> g_library, g_titles;
 static Playlist rotation;
-static std::wstring rotationDisplay; // Empty means all displays.
+static std::wstring rotationDisplay;
 static Notice g_notice;
 static int g_progress;
 static std::wstring g_optSrc, g_optDst;
@@ -71,7 +71,7 @@ static void AddToLibrary(const std::wstring& path) {
 static void LoadSettings() {
     std::wstring exe = ExePath();
     g_ini = exe.substr(0, exe.find_last_of(L'\\') + 1) + L"nocturne.ini";
-    // BOM UTF-16 supaya path dengan huruf non-Latin tersimpan benar.
+    // The profile API needs a UTF-16 BOM for Unicode paths.
     HANDLE f = CreateFileW(g_ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
         DWORD n;
@@ -174,19 +174,42 @@ static bool StartupEnabled() {
     return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
 }
 
-static void ToggleStartup() {
-    if (StartupEnabled()) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kName);
-        return;
-    }
-    std::wstring cmd = L"\"" + ExePath() + L"\" --background";
-    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kName, REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+static std::wstring StartupExe() {
+    constexpr wchar_t key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+                              L"{32F95FBE-9046-40EF-83C0-D32B22588D94}_is1";
+    std::wstring dir(32768, 0);
+    DWORD size = DWORD(dir.size() * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"InstallLocation", RRF_RT_REG_SZ, nullptr, dir.data(), &size)
+        != ERROR_SUCCESS || !dir[0]) return {};
+    dir.resize(wcslen(dir.c_str()));
+    if (dir.back() != L'\\') dir += L'\\';
+    return dir + L"Nocturne.exe";
 }
 
-// Nama lama aplikasi ini: tutup yang masih jalan dan pindahkan setelan startup-nya.
+static bool WriteStartup(const std::wstring& exe) {
+    std::wstring cmd = L"\"" + exe + L"\" --background";
+    return RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kName, REG_SZ, cmd.c_str(),
+                           DWORD((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+static void ToggleStartup() {
+    if (StartupEnabled()) RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kName);
+    else {
+        auto exe = StartupExe();
+        WriteStartup(exe.empty() ? ExePath() : exe);
+    }
+}
+
+static void SyncStartup() {
+    auto exe = StartupExe();
+    if (!SamePath(exe, ExePath())) return;
+    bool legacy = RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"Latar", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    if ((legacy || StartupEnabled()) && WriteStartup(exe) && legacy)
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Latar");
+}
+
 static void ReplaceLatar() {
     if (HWND old = FindWindowW(L"LatarMain", nullptr)) PostMessageW(old, WM_COMMAND, 107, 0);
-    if (RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Latar") == ERROR_SUCCESS && !StartupEnabled()) ToggleStartup();
 }
 
 static void AddTray() {
@@ -202,10 +225,12 @@ static void AddTray() {
 }
 
 static void UpdatePause() {
+    bool battery = g_batteryPause && OnBattery();
+    g_covered = !g_userPaused && !g_locked && !g_displayOff && !battery && g_coveredPause && AllMonitorsCovered();
     const wchar_t* why = g_userPaused                             ? L"Paused"
                          : g_locked || g_displayOff                ? L"Paused while the screen is off or locked"
-                         : g_batteryPause && OnBattery()           ? L"Paused to save battery"
-                         : g_coveredPause && AllMonitorsCovered()  ? L"Paused while apps cover the screen"
+                         : battery                                 ? L"Paused to save battery"
+                         : g_covered                               ? L"Paused while apps cover the screen"
                                                                    : nullptr;
     bool p = why != nullptr;
     if (p != g_paused) {
@@ -222,7 +247,7 @@ static void UpdatePause() {
 static void Fail(const wchar_t* text) {
     g_error = text;
     UpdatePause();
-    if (PanelWindow()) return;  // sudah terlihat di jendela menu
+    if (PanelWindow()) return;
     NOTIFYICONDATAW n = g_tray;
     n.uFlags = NIF_INFO;
     n.dwInfoFlags = NIIF_WARNING;
@@ -304,7 +329,8 @@ static bool Advance(size_t target) {
         return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE));
     });
     if (i == g_library.size()) return false;
-    rotation.elapsed = rotation.last = 0;
+    rotation.elapsed = 0;
+    rotation.last = GetTickCount64();
     ApplyVideo(g_library[i], target, true);
     return true;
 }
@@ -349,6 +375,7 @@ void PlaylistMenu(POINT point) {
         rotation.minutes = minutes;
     } else if (choice == 5) rotation.picks.clear();
     rotation.reset(g_library.size());
+    rotation.last = GetTickCount64();
     SavePlaylist();
     PanelRefresh();
 }
@@ -356,7 +383,13 @@ void PlaylistMenu(POINT point) {
 std::wstring DisplayLabel(int id) {
     if (id == ID_PLAYLIST) {
         if (!rotation.enabled) return L"Playlist";
-        return (rotation.shuffle ? L"Shuffle " : L"Auto ") + std::to_wstring(rotation.minutes) + L"m";
+        if (RotationTarget() == SIZE_MAX) return L"Offline";
+        if (g_paused && !g_covered) return L"Paused";
+        auto left = (uint64_t(rotation.minutes) * 60000 - rotation.elapsed + 999) / 1000;
+        if (!left) return L"Next ready";
+        wchar_t time[12];
+        swprintf_s(time, L"%u:%02u", unsigned(left / 60), unsigned(left % 60));
+        return std::wstring(rotation.shuffle ? L"Mix " : L"Auto ") + time;
     }
     if (id == ID_DISPLAY) return g_screen ? g_displays[g_screen - 1].name : L"All displays";
     if (id == ID_FIT) return modes[int(g_fit)];
@@ -534,7 +567,6 @@ static void PickVideos() {
     g_picking = false;
 }
 
-// Ukuran terkecil yang masih memenuhi monitor terbesar.
 static SIZE FitSize(SIZE v) {
     double s = 0;
     for (auto& m : GetMonitors())
@@ -602,7 +634,7 @@ static void ShowMenu() {
 }
 
 static void EnsureWallpaper() {
-    // Jendela ikut hancur kalau Explorer restart; tempel ulang begitu desktop siap.
+    // Explorer destroys its child windows on restart.
     if (!IsWindow(g_wall)) {
         g_wall = CreateWallpaperWindow(g_inst);
         if (g_wall) PlayerAttach(g_wall);
@@ -635,8 +667,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         EnsureWallpaper();
         if (!g_picking && g_notice != Notice::Working) UpdateTick(g_ini, g_tray);
         UpdatePause();
-        if (rotation.enabled && rotation.due(GetTickCount64(), g_paused || g_picking || g_notice == Notice::Working || PanelBusy()))
-            Advance(RotationTarget());
+        if (rotation.enabled) {
+            bool defer = g_covered || g_picking || g_notice == Notice::Working || PanelBusy();
+            if (rotation.due(GetTickCount64(), g_paused && !g_covered, defer)) Advance(RotationTarget());
+            RefreshCountdown();
+        }
         return 0;
     case WM_APP_FRAME:
         PlayerFrame();
@@ -707,7 +742,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     bool running = GetLastError() == ERROR_ALREADY_EXISTS;
     g_showMsg = RegisterWindowMessageW(L"Nocturne.Show");
     if (!once) return 1;
-    if (running) {  // sudah jalan: cukup buka jendela menunya
+    if (running) {
         HWND other = FindWindowW(L"NocturneMain", nullptr);
         DWORD pid = 0;
         GetWindowThreadProcessId(other, &pid);
@@ -720,10 +755,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_inst = inst;
     LoadSettings();
     InitUpdates(g_ini);
+    SyncStartup();
     if (__argc < 2) ReplaceLatar();
-    // Nocturne.exe --background: tanpa jendela menu. Nocturne.exe "video.mp4": langsung pakai video itu.
     bool background = __argc > 1 && !wcscmp(__wargv[1], L"--background");
-    if (__argc > 1 && !background) {
+    bool updated = __argc == 2 && !wcsncmp(__wargv[1], L"--updated=", 10);
+    if (__argc > 1 && !background && !updated) {
         wchar_t full[32768];
         if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) {
             g_video = full;
@@ -757,6 +793,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     UpdatePause();
     SetCoalescableTimer(g_main, kTimer, 1000, nullptr, 250);
     if (!background) PanelShow();
+    if (updated && PanelWindow()) UpdateReady(__wargv[1] + 10);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -770,6 +807,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     PlayerShutdown();
     if (IsWindow(g_wall)) DestroyWindow(g_wall);
     RestoreDesktop();
+    CloseHandle(once);
+    FinishUpdate();
     OleUninitialize();
     return 0;
 }

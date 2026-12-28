@@ -10,8 +10,6 @@
 
 using Microsoft::WRL::ComPtr;
 
-// Membuat salinan H.264 seukuran layar di thread terpisah; file asli tidak disentuh.
-
 #define TRY(x) if (FAILED(hr = (x))) return hr
 
 static std::thread g_thread;

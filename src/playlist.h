@@ -28,14 +28,19 @@ struct Playlist {
         reset(remaining);
     }
 
-    bool due(uint64_t now, bool blocked) {
+    bool due(uint64_t now, bool blocked, bool defer = false) {
         if (!enabled || blocked) {
             last = 0;
             return false;
         }
         if (last) elapsed += now - last;
         last = now;
-        if (elapsed < uint64_t(minutes) * 60000) return false;
+        auto interval = uint64_t(minutes) * 60000;
+        if (elapsed < interval) return false;
+        if (defer) {
+            elapsed = interval;
+            return false;
+        }
         elapsed = 0;
         return true;
     }

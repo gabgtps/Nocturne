@@ -77,13 +77,17 @@ jobs:
           }
           $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii -NoNewline
+          $app = "Nocturne-$env:NOCTURNE_VERSION-x64.exe"
+          Copy-Item Nocturne.exe "dist/$app"
+          $digest = (Get-FileHash "dist/$app" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $app" | Set-Content "dist/$app.sha256" -Encoding ascii -NoNewline
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
           path: |
-            dist/Nocturne-Setup-*-x64.exe
-            dist/Nocturne-Setup-*-x64.exe.sha256
+            dist/Nocturne-*-x64.exe
+            dist/Nocturne-*-x64.exe.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -109,7 +113,8 @@ jobs:
             target=(--target "$GITHUB_SHA")
           fi
           name="Nocturne-Setup-${tag#v}-x64.exe"
-          sha256sum --check "$name.sha256"
+          app="Nocturne-${tag#v}-x64.exe"
+          sha256sum --check "$name.sha256" "$app.sha256"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists. Refusing to replace it."
             exit 1
@@ -124,6 +129,6 @@ jobs:
               printf "\n## Changes\n%s\n" "$changes" >> "$notes"
             fi
           fi
-          gh release create "$tag" "$name" "$name.sha256" "${target[@]}" \
+          gh release create "$tag" "$name" "$name.sha256" "$app" "$app.sha256" "${target[@]}" \
             --title "Nocturne $tag" --generate-notes \
             --notes-file "$notes"

@@ -18,12 +18,10 @@
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 
-// Jendela menu: video memenuhi jendela, kontrol digambar ke satu lapisan transparan di atasnya.
-// Tombolnya tetap BUTTON asli (input, fokus, pembaca layar) tapi tidak menggambar apa pun.
-// Semua sumber dayanya hanya hidup selama jendela terbuka. Ukuran dalam piksel logis (96 dpi).
+// Native buttons handle input and accessibility. A single overlay draws the controls.
 
 constexpr int kW = 860, kH = 560, kPad = 32, kSheet = 336;
-constexpr int kTileW = 144, kTileH = 81, kTileGap = 14, kRing = 5;  // kRing: ruang garis pilihan di luar kotak
+constexpr int kTileW = 144, kTileH = 81, kTileGap = 14, kRing = 5;
 constexpr int kStripY = kH - 28 - kTileH - kRing;
 enum { ID_GEAR = 201, ID_MIN, ID_CLOSE, ID_TITLE, ID_EDIT };
 
@@ -53,14 +51,14 @@ static std::vector<std::wstring> g_shown;
 static std::wstring g_current;
 static int g_scroll;
 static bool g_sheet, g_editing;
-static float g_slide, g_slideFrom;  // 0 = Settings tertutup, 1 = terbuka penuh
+static float g_slide, g_slideFrom;
 using Clock = std::chrono::steady_clock;
 static Clock::time_point g_slideStart;
 static float Progress(Clock::time_point start, float ms) {
     return std::min(1.0f, std::chrono::duration<float, std::milli>(Clock::now() - start).count() / ms);
 }
 
-// Satu pesan maksimum dalam antrean, meskipun render lebih lambat dari layar.
+// Queue at most one pending frame.
 struct FrameClock {
     HWND window;
     HMONITOR monitor;
@@ -235,7 +233,6 @@ static HBITMAP Thumb(const std::wstring& path) {
     return nullptr;
 }
 
-// Baris kedua hanya muncul kalau ada yang perlu dikatakan.
 static std::wstring StatusLine(const AppState& st) {
     if (st.notice == Notice::Oversize) return L"This video is larger than your screen.";
     if (st.notice == Notice::Failed) return L"The lighter copy couldn't be made.";
@@ -263,7 +260,6 @@ static float TextWidth(const std::wstring& s, const Gdiplus::Font& f) {
     return r.Width;
 }
 
-// Lapisan paling bawah (GDI biasa): terlihat hanya selama video belum tampil.
 static void PaintBackdrop(HDC dc) {
     RECT r{0, 0, S(kW), S(kH)};
     AppState st = GetAppState();
@@ -362,7 +358,7 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
         float a = float(S(first ? 6 : 8));
         g.DrawLine(&pen, cx - a, cy, cx + a, cy);
         g.DrawLine(&pen, cx, cy - a, cx, cy + a);
-    } else if (id == ID_TITLE) {  // pensil muncul saat judul disentuh
+    } else if (id == ID_TITLE) {
         RECT in{rc.right - S(34), rc.top, rc.right, rc.bottom};
         if (hot) Text(g, L"\xE70F", in, *g_fIcon, C(kText), Gdiplus::StringAlignmentCenter);
     } else if (frame) {
@@ -390,7 +386,7 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
         g.FillEllipse(&knob, on ? t.GetRight() - k - pad : t.X + pad, t.Y + pad, k, k);
         RECT in{rc.left + S(10), rc.top, rc.right - S(56), rc.bottom};
         Text(g, label, in, *g_fBody, C(kText));
-    } else {  // Make lighter, Quit
+    } else {
         FillRound(g, r, rad, C(kText, down ? 30 : hot ? 72 : 44));
         Text(g, label, rc, *g_fSmall, C(kText), Gdiplus::StringAlignmentCenter);
     }
@@ -407,7 +403,7 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     }
 }
 
-// Kotak edit asli tertutup lapisan ini, jadi teks, pilihan, dan kursornya digambar ulang di sini.
+// The overlay covers the native edit control, including its caret.
 static void PaintEdit(Gdiplus::Graphics& g, RECT r) {
     HWND e = GetDlgItem(g_panel, ID_EDIT);
     wchar_t t[128];
@@ -430,7 +426,7 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
     auto shade = [&](int y, int h, int from, int mid, int to) {
         RECT r = Box(0, y, kW, h);
         Gdiplus::RectF b = F(r);
-        b.Y -= 1;  // tepi gradien GDI+ bisa mengulang warna awal
+        b.Y -= 1;  // Avoid the GDI+ gradient wrap seam.
         b.Height += 2;
         Gdiplus::LinearGradientBrush br(b, C(kNight, from), C(kNight, to), Gdiplus::LinearGradientModeVertical);
         Gdiplus::Color stops[]{C(kNight, from), C(kNight, mid), C(kNight, to)};
@@ -457,7 +453,7 @@ static void PaintOverlay(Gdiplus::Graphics& g) {
     RECT strip;
     GetWindowRect(g_strip, &strip);
     MapWindowPoints(nullptr, g_panel, reinterpret_cast<POINT*>(&strip), 2);
-    float edge = S(kW) - S(kSheet) * g_slide;  // tepi kiri lembar Settings
+    float edge = S(kW) - S(kSheet) * g_slide;
     g.SetClip(Gdiplus::RectF(float(strip.left), 0, edge - strip.left, float(S(kH))));
     for (HWND b = GetWindow(g_strip, GW_CHILD); b; b = GetWindow(b, GW_HWNDNEXT)) PaintButton(g, b, st);
     if (!empty) PaintButton(g, GetDlgItem(g_panel, ID_PAUSE), st, true);
@@ -552,7 +548,7 @@ static void EndRename(bool save) {
 
 static LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     LRESULT r = DefSubclassProc(h, msg, w, l);
-    if (msg == WM_KILLFOCUS && w) EndRename(true);  // w kosong: pindah ke aplikasi lain, lanjut nanti
+    if (msg == WM_KILLFOCUS && w) EndRename(true);
     if (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK ||
         msg == WM_PASTE || msg == WM_CUT || (msg == WM_MOUSEMOVE && (w & MK_LBUTTON)))
         Redraw();
@@ -585,7 +581,7 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
     case WM_SETFOCUS:
-        if (GetParent(h) == g_strip) {  // geser supaya kotak yang difokuskan terlihat penuh
+        if (GetParent(h) == g_strip) {
             RECT r;
             GetWindowRect(h, &r);
             MapWindowPoints(nullptr, g_strip, reinterpret_cast<POINT*>(&r), 2);
@@ -613,7 +609,7 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PT
                 std::wstring arg = L"/select,\"" + path + L"\"";
                 ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
             }
-            if (c == 3) {  // pilih dulu, judulnya diedit di tempat
+            if (c == 3) {
                 if (g_sheet) SendMessageW(g_panel, WM_COMMAND, IDCANCEL, 0);
                 SendMessageW(GetMainWindow(), WM_COMMAND, id, 0);
                 BeginRename();
@@ -696,7 +692,6 @@ public:
         AddRef();
         return S_OK;
     }
-    // Objek statis, masa hidupnya sama dengan aplikasi.
     ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
@@ -759,10 +754,10 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_NCCALCSIZE:
-        if (w && GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) return 0;  // tanpa bilah judul, video sampai ke tepi
+        if (w && GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) return 0;
         break;
     case WM_NCACTIVATE:
-        return DefWindowProcW(h, msg, w, -1);  // jangan gambar bingkai lama
+        return DefWindowProcW(h, msg, w, -1);
     case WM_NCHITTEST: {
         if (h != g_panel) break;
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -780,17 +775,17 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_CTLCOLORBTN:
         return LRESULT(GetStockObject(NULL_BRUSH));
     case WM_DRAWITEM:
-        return TRUE;  // semua digambar di Render()
+        return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (g_editing && (id == IDOK || id == IDCANCEL)) {
             EndRename(id == IDOK);
         } else if (id == ID_EDIT) {
             Redraw();
-        } else if (id == IDCANCEL) {  // Esc
+        } else if (id == IDCANCEL) {
             if (g_sheet) ShowSheet(false);
             else DestroyWindow(g_panel);
-        } else if (id == IDOK) {  // Enter
+        } else if (id == IDOK) {
             SendMessageW(GetFocus(), BM_CLICK, 0, 0);
         } else if (l && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DBLCLK)) {
             if (id == ID_DISPLAY || id == ID_FIT || id == ID_FPS || id == ID_PLAYLIST) {
@@ -876,7 +871,6 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
 
 HWND PanelWindow() { return g_panel; }
 
-// Menu klik kanan sendiri, dipakai koleksi dan ikon tray. Jalan juga saat jendela menu tertutup.
 static struct Popup {
     HWND wnd;
     std::wstring head;
@@ -892,7 +886,7 @@ static struct Popup {
     int paintedHot;
 } g_pop;
 static bool PopupOpen() { return g_pop.wnd != nullptr; }
-constexpr int kPopW = 236, kPopRow = 36, kPopSep = 13, kPopHead = 40, kPopPad = 6, kPopEdge = 14;  // kPopEdge: ruang bayangan
+constexpr int kPopW = 236, kPopRow = 36, kPopSep = 13, kPopHead = 40, kPopPad = 6, kPopEdge = 14;
 
 static RECT PopRow(size_t i) {
     int y = kPopEdge + kPopHead;
@@ -1006,7 +1000,7 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"NocturneMenu";
-    RegisterClassW(&wc);  // gagal kalau sudah terdaftar, tidak apa-apa
+    RegisterClassW(&wc);
 
     g_pop = {};
     g_pop.head = head;
@@ -1023,7 +1017,6 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
         for (auto& m : items) body += m.id ? kPopRow : kPopSep;
         g_pop.w = S(kPopW + 2 * kPopEdge);
         g_pop.h = S(kPopHead + body + kPopPad + 2 * kPopEdge);
-        // Buka ke bawah kanan kursor; berbalik kalau tidak muat (misalnya dari tray).
         MONITORINFO mi{sizeof mi};
         GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
         const RECT& a = mi.rcWork;
@@ -1074,6 +1067,16 @@ int PopupAt(POINT p, const std::wstring& head, const std::vector<MenuItem>& item
     return g_pop.picked;
 }
 
+void RefreshCountdown() {
+    if (!g_panel || g_sheet || IsIconic(g_panel) || !IsWindowVisible(g_panel)) return;
+    wchar_t previous[32]{};
+    GetDlgItemTextW(g_panel, ID_PLAYLIST, previous, 32);
+    auto label = DisplayLabel(ID_PLAYLIST);
+    if (label == previous) return;
+    SetDlgItemTextW(g_panel, ID_PLAYLIST, label.c_str());
+    Redraw();
+}
+
 bool PanelBusy() {
     return g_editing || PopupOpen() || (g_panel && !IsWindowEnabled(g_panel));
 }
@@ -1089,7 +1092,7 @@ void PanelRefresh() {
     }
     for (size_t i = 0; i < st.library.size(); i++)
         SetDlgItemTextW(g_strip, int(ID_ITEM + i), TitleOf(st.library[i]).c_str());
-    if (st.video != g_current) {  // geser ke video yang baru dipilih
+    if (st.video != g_current) {
         EndRename(true);
         g_current = st.video;
         InvalidateRect(g_panel, nullptr, FALSE);
@@ -1176,7 +1179,6 @@ void PanelShow() {
     FitWindow();
     PanelRefresh();
 
-    // Tengah monitor tempat kursor berada.
     RECT r;
     GetWindowRect(g_panel, &r);
     int x = (a.left + a.right - (r.right - r.left)) / 2, y = (a.top + a.bottom - (r.bottom - r.top)) / 2;

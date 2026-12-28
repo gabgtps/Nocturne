@@ -4,7 +4,7 @@ static const wchar_t kClass[] = L"NocturneSurface";
 
 struct Desktop {
     HWND parent = nullptr;
-    HWND icons = nullptr;  // hanya diisi kalau ikon satu induk dengan wallpaper (Windows 11 24H2+)
+    HWND icons = nullptr;
 };
 
 static Desktop FindDesktop() {
@@ -12,7 +12,7 @@ static Desktop FindDesktop() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (!progman) return d;
 
-    // Pesan tak terdokumentasi: minta Explorer membuat lapisan WorkerW di belakang ikon.
+    // Undocumented Explorer request for the WorkerW layer behind the icons.
     DWORD_PTR r;
     SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &r);
 
@@ -23,7 +23,7 @@ static Desktop FindDesktop() {
         return d;
     }
 
-    // Windows lama: WorkerW yang dipakai ada tepat setelah WorkerW pemilik ikon.
+    // Older Explorer builds place the wallpaper host after the icon host.
     HWND w = nullptr;
     while ((w = FindWindowExW(nullptr, w, L"WorkerW", nullptr)) != nullptr) {
         if (FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr)) {
@@ -46,7 +46,6 @@ HWND CreateWallpaperWindow(HINSTANCE inst) {
     Desktop d = FindDesktop();
     if (!d.parent) return nullptr;
 
-    // WS_DISABLED: klik mouse diteruskan ke desktop.
     HWND wall = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE, kClass, L"",
                                 WS_CHILD | WS_DISABLED, 0, 0, 1, 1, d.parent, nullptr, inst, nullptr);
     if (!wall) return nullptr;
@@ -55,8 +54,7 @@ HWND CreateWallpaperWindow(HINSTANCE inst) {
     return wall;
 }
 
-// Cukup di bawah ikon dan di atas WorkerW. Tidak harus tepat di bawah ikon: kalau ada aplikasi
-// wallpaper lain, berebut posisi itu membuat layar berkedip.
+// Avoid z-order fights with other wallpaper apps.
 static bool BetweenIconsAndWallpaper(HWND wall, HWND icons) {
     for (HWND w = GetWindow(wall, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) {
         if (w == icons) return true;

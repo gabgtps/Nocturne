@@ -195,6 +195,14 @@ begin
   end;
 end;
 
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if Step = ssPostInstall then
+    if RegValueExists(HKCU, RunKey, 'Nocturne') or RegValueExists(HKCU, RunKey, 'Latar') then
+      if RegWriteStringValue(HKCU, RunKey, 'Nocturne', ExpandConstant('"{app}\Nocturne.exe" --background')) then
+        RegDeleteValue(HKCU, RunKey, 'Latar');
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Command: String;

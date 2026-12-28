@@ -13,7 +13,7 @@
 using Microsoft::WRL::ComPtr;
 #include "startup.h"
 
-// Original uses the media engine swapchain. Capped streams share one presentation timer.
+// Capped streams share one presentation timer.
 struct Output {
     SIZE size{}, native{};
     ComPtr<IUnknown> content;
@@ -210,7 +210,6 @@ static void PlaceVideo(IDCompositionVisual* frame, IDCompositionVisual* video, c
     }
 }
 
-// Swapchain yang sama dipasang di jendela menu, jadi preview hidup tidak butuh decode kedua.
 static void BuildPreview() {
     if (!g_dcomp) return;
     if (!g_pvWnd) {
@@ -218,13 +217,11 @@ static void BuildPreview() {
         g_overlay.Reset();
         return;
     }
-    // Paling atas: menutupi tombol asli, yang hanya dipakai untuk input dan fokus.
     if (!g_pvTarget && FAILED(g_dcomp->CreateTargetForHwnd(g_pvWnd, TRUE, &g_pvTarget))) return;
     ComPtr<IDCompositionVisual> root, v, over;
     if (FAILED(g_dcomp->CreateVisual(&root)) || FAILED(g_dcomp->CreateVisual(&v)) || FAILED(g_dcomp->CreateVisual(&over)))
         return;
     auto& preview = OutputFor(PreviewPath());
-    // Compose at monitor resolution before scaling the whole desktop into the panel.
     auto screen = PreviewDisplaySize();
     if (g_preload.empty() && preview.content && screen.cx > 0 && screen.cy > 0) {
         ComPtr<IDCompositionVisual> video;
@@ -332,7 +329,6 @@ static bool CreateEngine(ComPtr<IMFMediaEngineEx>& result, LONG generation) {
     result->SetAutoPlay(FALSE);
     return true;
 }
-
 
 void PlayerPrepare() {
     if (!g_engine) g_prepared = CreateEngine(g_engine, g_gen);
@@ -455,8 +451,7 @@ static void PresentStartup() {
 static bool Configure(IMFMediaEngineEx* engine, Output& out) {
     DWORD w = 0, h = 0;
     if (FAILED(engine->GetNativeVideoSize(&w, &h)) || !w || !h) return false;
-    // Preserve the whole source for portrait and landscape crops, without a 4K
-    // presentation buffer when every output is smaller.
+    // Keep the full aspect ratio without allocating an oversized presentation buffer.
     SIZE native{LONG(w), LONG(h)};
     double scale = 0;
     for (auto& d : Displays()) {
@@ -653,13 +648,12 @@ bool PlayerOnEvent(WPARAM ev, LPARAM gen) {
         g_ready = true;
         if (!g_startSurface) PlayerLayout();
         else g_engine->SetCurrentTime(g_startTime + 0.05);
-        // Panaskan decoder tanpa memasang video ke desktop atau preview.
         if (preloading && !g_paused && (g_preloadTimer = SetTimer(g_notify, 2, 2000, PausePreload)))
             g_engine->Play();
         else
             PlayerSetPaused(g_paused);
         break;
-    default:  // FORMATCHANGE / FIRSTFRAMEREADY: swapchain bisa berganti
+    default:
         if (FrameLimit()) {
             PlayerLayout();
             RetirePrevious();

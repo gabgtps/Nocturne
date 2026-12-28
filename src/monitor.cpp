@@ -39,7 +39,7 @@ static BOOL CALLBACK CheckWindow(HWND h, LPARAM p) {
     auto& s = *reinterpret_cast<CoverState*>(p);
     if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
 
-    // Lewati overlay tembus-klik (mis. overlay GPU) yang sebenarnya tidak menutupi desktop.
+    // Click-through overlays do not obscure the desktop.
     if (GetWindowLongPtrW(h, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
     wchar_t cls[32];
     GetClassNameW(h, cls, 32);

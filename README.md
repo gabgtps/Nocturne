@@ -58,13 +58,15 @@ If Nocturne is already running, launching it again brings up the existing panel.
 
 Open **Playlist** to play the library in order or turn on **Shuffle**. Right-click thumbnails and choose **Add to playlist** to make a selection in that order. A check mark identifies selected videos. **Use full library** clears the selection without deleting videos.
 
-Select a display or **All displays**, then enable **Auto change** with at least two videos. The target stays fixed when you browse other displays. Choose an interval of 1, 5, 10, 15, 30 or 60 minutes. The countdown pauses with playback. **Next wallpaper** advances immediately.
+Select a display or **All displays**, then enable **Auto change** with at least two videos. The target stays fixed when you browse other displays. Choose an interval of 1, 5, 10, 15, 30 or 60 minutes. The countdown pauses on manual pause, battery pause, lock and display sleep. When other windows cover the desktop, the countdown continues and one pending change runs when the desktop becomes visible. **Next wallpaper** advances immediately.
 
 ## Updates
 
 Nocturne checks [GitHub Releases](https://github.com/gabgtps/Nocturne/releases) in the background once a day by default. Turn off **Check daily for updates** in Settings to use manual checks only. Checks send the app version in the user agent, without video paths or settings.
 
-When a newer stable release is available, select **Download** in Settings. Nocturne verifies the size and SHA-256 against GitHub's release metadata and shows the release notes before asking to install. **Install and reopen** stores the original installer in `%LOCALAPPDATA%\Nocturne\Updates` and runs Setup without its wizard for registered installations. Windows may still ask for confirmation. The checksum verifies file integrity. Publisher verification requires a digital signature. Portable copies open the normal Setup wizard.
+Select **Download** in Settings to fetch the standalone Windows executable from GitHub Releases. Nocturne verifies its size, SHA-256, product name and version. **Update and reopen** replaces only Nocturne.exe in its current writable folder. Windows may ask for confirmation. GitHub checksums verify file integrity. Publisher verification requires a digital signature.
+
+The previous process checks startup for up to 30 seconds, then watches for early exits for three seconds. If launch is blocked or startup fails, it restores the previous executable and tries to reopen it. This protects the executable only. If a file lock prevents restoration, the error shows the backup path. Use the installer for first installs and upgrades from versions that only support Setup.
 
 ## Storage and privacy
 
