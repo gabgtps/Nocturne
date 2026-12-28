@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Id": "org.nocturne.video",
+        "Name": "Nocturne",
+        "Description": "Loop a local video on the desktop",
+        "Icon": "video-x-generic",
+        "License": "MIT",
+        "Version": "1.7.0",
+        "Authors": [{ "Name": "Nocturne contributors" }]
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

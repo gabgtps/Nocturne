@@ -15,6 +15,8 @@ Nocturne plays a muted, looping video behind your desktop icons. Drop a video in
 - Create a smaller H.264 copy of an oversized video while keeping the original.
 - Start with Windows and keep the wallpaper running when the panel closes.
 
+**Linux users** can try the [v1.7.0 preview](linux/README.md) for KDE Plasma 6, GNOME, Sway, Hyprland and X11.
+
 ## Get started
 
 1. Build the app using the instructions below, or run the setup executable if you have a packaged release.

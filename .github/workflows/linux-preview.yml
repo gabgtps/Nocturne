@@ -1,0 +1,26 @@
+name: Linux preview
+
+on:
+  pull_request:
+    paths:
+      - 'linux/**'
+      - '.github/workflows/linux-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install headless UI test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-tk xvfb xauth
+      - name: Test Linux controller and library
+        run: xvfb-run -a /usr/bin/python3 -B -m unittest discover -s linux -v
