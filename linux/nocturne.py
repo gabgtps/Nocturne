@@ -152,9 +152,9 @@ def panel(args, library):
             status.set(str(error))
 
     def selected(*_):
-        if items.curselection():
+        if library.paths:
             library.deck.clear()
-            play(library.paths[items.curselection()[0]])
+            play(library.paths[(items.curselection() or (0,))[0]])
 
     def advance():
         if library.paths:

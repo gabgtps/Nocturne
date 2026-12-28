@@ -24,7 +24,11 @@ def detect(env):
 
 
 def command(*args):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=8)
+    # The first wallpaper load can block Plasma while it starts Qt Multimedia.
+    try:
+        result = subprocess.run(args, text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{Path(args[0]).name} timed out. Your desktop may be busy. Try again.") from None
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or f"{args[0]} failed ({result.returncode})")
     return result.stdout.strip()
