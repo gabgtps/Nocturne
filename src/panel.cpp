@@ -24,7 +24,7 @@ constexpr int kW = 860, kH = 560, kPad = 32, kSheet = 336;
 constexpr int kTileW = 144, kTileH = 81, kTileGap = 14, kRing = 5;
 constexpr int kStripY = kH - 28 - kTileH - kRing;
 enum { ID_GEAR = 201, ID_MIN, ID_CLOSE, ID_TITLE, ID_EDIT };
-constexpr int kSheetIds[]{ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_HOTKEYS, ID_AUTOMATION, ID_UPDATE, ID_EXIT};
+constexpr int kSheetIds[]{ID_COVERED, ID_BATTERY, ID_STARTUP, ID_AUTOUPDATE, ID_HOTKEYS, ID_AUTOMATION, ID_BLOOD_FX, ID_UPDATE, ID_EXIT};
 
 constexpr COLORREF kNight = RGB(18, 25, 37), kHaze = RGB(49, 62, 84), kMenu = RGB(27, 36, 51);
 constexpr COLORREF kLamp = RGB(248, 193, 143), kText = RGB(247, 245, 241), kMuted = RGB(190, 202, 221);
@@ -321,7 +321,7 @@ static void PaintButton(Gdiplus::Graphics& g, HWND h, const AppState& st, bool f
     float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
     bool focus = GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
     float rad = float(S(path || id == ID_ADD ? 8 : 6));
-    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE || id == ID_AUTOMATION) rad = r.Height / 2;
+    if (id == ID_PAUSE || id == ID_OPTIMIZE || id == ID_EXIT || id == ID_UPDATE || id == ID_AUTOMATION || id == ID_BLOOD_FX) rad = r.Height / 2;
 
     if (path) {
         HBITMAP t = Thumb(*path);
@@ -747,6 +747,7 @@ static void Layout() {
     Place(ID_AUTOUPDATE, sx, 240, sw, 38);
     Place(ID_HOTKEYS, sx, 278, sw, 38);
     Place(ID_AUTOMATION, kW - kSheet + 28, 348, kSheet - 56, 34);
+    Place(ID_BLOOD_FX, kW - kSheet + 28, 386, kSheet - 56, 34);
     Place(ID_UPDATE, kW - kSheet + 28, 424, kSheet - 56, 34);
     Place(ID_EXIT, kW - 28 - 76, kH - 75, 76, 34);
     PlaceTitle();
@@ -1300,6 +1301,7 @@ void PanelShow() {
     AddButton(g_panel, ID_AUTOUPDATE, L"Check daily for updates");
     AddButton(g_panel, ID_HOTKEYS, L"Global hotkeys");
     AddButton(g_panel, ID_AUTOMATION, L"Pause for specific apps");
+    AddButton(g_panel, ID_BLOOD_FX, L"Add Blood FX wallpapers");
     AddButton(g_panel, ID_UPDATE, UpdateLabel());
     AddButton(g_panel, ID_EXIT, L"Quit");
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_panel, HMENU(INT_PTR(ID_EDIT)), inst, nullptr);

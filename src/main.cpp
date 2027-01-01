@@ -294,7 +294,7 @@ static void CALLBACK ProbeFiles(PTP_CALLBACK_INSTANCE instance, void* data) {
     std::unique_ptr<FileProbe> probe(static_cast<FileProbe*>(data));
     CallbackMayRunLong(instance);
     for (auto& path : probe->paths)
-        probe->missing.push_back(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+        probe->missing.push_back(!blood_fx::IsPath(path) && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
     if (PostMessageW(probe->notify, WM_APP_PROBE, 0, LPARAM(probe.get()))) probe.release();
 }
 
@@ -418,6 +418,7 @@ static bool Advance(size_t target) {
     auto& current = g_displays[target ? target - 1 : 0].path;
     auto pos = std::find_if(g_library.begin(), g_library.end(), [&](auto& p) { return SamePath(current, p); });
     auto i = rotation.next(size_t(pos - g_library.begin()), g_library.size(), [](size_t index) {
+        if (blood_fx::IsPath(g_library[index])) return true;
         DWORD attr = GetFileAttributesW(g_library[index].c_str());
         return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE));
     });
@@ -501,8 +502,10 @@ static void RunSchedule() {
     }
     if (!retry.due(GetTickCount64())) return;
     const auto& path = g_library[index];
-    DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE))) return;
+    if (!blood_fx::IsPath(path)) {
+        DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE))) return;
+    }
     retry = {};
     automation.markApplied(slot);
     rotation.reset(g_library.size());
@@ -960,10 +963,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     bool background = __argc > 1 && !wcscmp(__wargv[1], L"--background");
     bool updated = __argc == 2 && !wcsncmp(__wargv[1], L"--updated=", 10);
     if (__argc > 1 && !background && !updated) {
-        wchar_t full[32768];
-        if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) {
-            g_video = full;
+        std::wstring arg = __wargv[1];
+        if (blood_fx::IsPath(arg)) {
+            g_video = arg;
             WritePrivateProfileStringW(L"Displays", nullptr, nullptr, g_ini.c_str());
+        } else {
+            wchar_t full[32768];
+            if (GetFullPathNameW(__wargv[1], 32768, full, nullptr)) {
+                g_video = full;
+                WritePrivateProfileStringW(L"Displays", nullptr, nullptr, g_ini.c_str());
+            }
         }
     }
 
