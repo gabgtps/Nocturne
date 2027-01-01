@@ -12,6 +12,7 @@
 
 using Microsoft::WRL::ComPtr;
 #include "startup.h"
+#include "blood_fx.h"
 
 // Capped streams share one presentation timer.
 struct Output {
@@ -70,6 +71,20 @@ static std::deque<ComPtr<IMFMediaEngineEx>> g_retired;
 static PTP_WORK g_retireWork;
 static ComPtr<IMFMediaEngineEx> g_previous;
 static UINT_PTR g_retireTimer;
+static blood_fx::Api g_bloodApi;
+static uint64_t g_bloodHandle;
+static ComPtr<IDCompositionSurface> g_bloodSurface;
+static std::vector<uint8_t> g_bloodPixels;
+static SIZE g_bloodSize{640, 360};
+static Clock::time_point g_bloodLastTick;
+
+static void CloseBloodFx() {
+    if (g_bloodHandle && g_bloodApi.destroy) g_bloodApi.destroy(g_bloodHandle);
+    g_bloodHandle = 0;
+    g_bloodSurface.Reset();
+    g_bloodPixels.clear();
+    g_bloodLastTick = {};
+}
 
 static void CALLBACK RetireEngine(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
@@ -144,6 +159,7 @@ static void RetirePrevious() {
 static void CALLBACK RetireTimeout(HWND, UINT, UINT_PTR, DWORD) { RetirePrevious(); }
 
 static void CloseEngine(bool switching = false) {
+    CloseBloodFx();
     CancelPendingSource();
     startup::Stop();
     g_startSurface.Reset();
@@ -309,6 +325,7 @@ void PlayerClose() {
 }
 
 SIZE PlayerVideoSize() {
+    if (g_bloodHandle) return g_bloodSize;
     DWORD w = 0, h = 0;
     if (g_ready && g_preload.empty()) g_engine->GetNativeVideoSize(&w, &h);
     return {LONG(w), LONG(h)};
@@ -381,8 +398,35 @@ static void CALLBACK BeginSource(HWND, UINT, UINT_PTR timer, DWORD) {
     }
 }
 
+static bool OpenBloodFx(const std::wstring& path) {
+    if (!g_dcomp || !g_bloodApi.EnsureLoaded()) return false;
+    CloseEngine();
+    uint32_t preset = blood_fx::PresetId(path);
+    g_bloodHandle = g_bloodApi.create(preset, UINT(g_bloodSize.cx), UINT(g_bloodSize.cy));
+    if (!g_bloodHandle) return false;
+    if (FAILED(g_dcomp->CreateSurface(g_bloodSize.cx, g_bloodSize.cy, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      DXGI_ALPHA_MODE_IGNORE, &g_bloodSurface))) {
+        CloseBloodFx();
+        return false;
+    }
+    g_bloodPixels.resize(size_t(g_bloodSize.cx) * size_t(g_bloodSize.cy) * 4);
+    g_bloodLastTick = Clock::now();
+    if (g_bloodApi.render(g_bloodHandle, 0.0f, g_bloodPixels.data(), g_bloodPixels.size()) < 0 ||
+        !UploadSurface(g_bloodSurface.Get(), g_bloodPixels.data(), g_bloodSize)) {
+        CloseBloodFx();
+        return false;
+    }
+    primary.size = g_bloodSize;
+    primary.native = g_bloodSize;
+    primary.content = g_bloodSurface;
+    Compose();
+    ScheduleFrame();
+    return true;
+}
+
 bool PlayerOpen(const std::wstring& path) {
     if (!g_dcomp) return false;
+    if (blood_fx::IsPath(path)) return OpenBloodFx(path);
     if (g_sourceTimer == kPlaybackSource) PlayerClose();
     else CancelPendingSource();
     if (g_preload.empty() && !g_prepared && g_engine) CloseEngine(true);
@@ -511,8 +555,9 @@ static bool Configure(IMFMediaEngineEx* engine, Output& out) {
 
 static void ScheduleFrame() {
     if (!frameTimer) return;
-    if (!FrameLimit() || g_paused || ((!primary.chain || !g_preload.empty()) &&
-        std::none_of(extras.begin(), extras.end(), [](auto& e) { return e.output.chain != nullptr; }))) {
+    bool hasBlood = g_bloodHandle != 0 && g_bloodSurface != nullptr;
+    if (g_paused || (!hasBlood && (!FrameLimit() || ((!primary.chain || !g_preload.empty()) &&
+        std::none_of(extras.begin(), extras.end(), [](auto& e) { return e.output.chain != nullptr; }))))) {
         SetThreadpoolTimer(frameTimer, nullptr, 0, 0);
         deadline = {};
         return;
@@ -538,13 +583,27 @@ static void PresentFrame(IMFMediaEngineEx* engine, Output& out) {
 }
 
 void PlayerFrame() {
-    if (g_paused || !FrameLimit() || deadline == Clock::time_point{}) return;
-    if (Clock::now() >= deadline) {
-        if (g_preload.empty()) PresentFrame(g_engine.Get(), primary);
-        for (auto& e : extras) PresentFrame(e.engine.Get(), e.output);
-        auto period = std::chrono::nanoseconds(1000000000 / FrameLimit());
+    bool hasBlood = g_bloodHandle != 0 && g_bloodSurface != nullptr;
+    if (g_paused || (!hasBlood && !FrameLimit()) || deadline == Clock::time_point{}) return;
+    auto now = Clock::now();
+    if (now >= deadline) {
+        if (hasBlood) {
+            float dt = std::chrono::duration<float>(now - g_bloodLastTick).count();
+            if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
+            g_bloodLastTick = now;
+            if (g_bloodApi.render(g_bloodHandle, dt, g_bloodPixels.data(), g_bloodPixels.size()) > 0 &&
+                UploadSurface(g_bloodSurface.Get(), g_bloodPixels.data(), g_bloodSize)) {
+                g_dcomp->Commit();
+            }
+        }
+        if (FrameLimit()) {
+            if (g_preload.empty()) PresentFrame(g_engine.Get(), primary);
+            for (auto& e : extras) PresentFrame(e.engine.Get(), e.output);
+        }
+        int fps = FrameLimit() ? FrameLimit() : 60;
+        auto period = std::chrono::nanoseconds(1000000000 / fps);
         deadline += std::chrono::duration_cast<Clock::duration>(period);
-        if (deadline < Clock::now()) deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(period);
+        if (deadline < now) deadline = now + std::chrono::duration_cast<Clock::duration>(period);
     }
     ScheduleFrame();
 }
@@ -694,6 +753,7 @@ void PlayerShutdown() {
     for (auto& e : extras) if (e.engine) e.engine->Shutdown();
     extras.clear();
     CloseEngine();
+    g_bloodApi.Unload();
     if (startup::worker.joinable()) startup::worker.join();
     if (g_retireWork) {
         WaitForThreadpoolWorkCallbacks(g_retireWork, FALSE);

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "blood_fx.h"
 #include "playlist.h"
 #include "automation.h"
 #include <algorithm>
@@ -87,7 +88,7 @@ static void AddToLibrary(const std::wstring& path) {
     for (auto& p : g_library)
         if (SamePath(p, path)) return;
     g_library.push_back(path);
-    g_titles.push_back(NewTitle());
+    g_titles.push_back(blood_fx::IsPath(path) ? blood_fx::Title(path) : NewTitle());
 }
 
 static void LoadSettings() {
@@ -325,13 +326,15 @@ static void OpenVideo() {
         PlayerPrepare();
         return;
     }
-    if (GetFileAttributesW(g_video.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!blood_fx::IsPath(g_video) && GetFileAttributesW(g_video.c_str()) == INVALID_FILE_ATTRIBUTES) {
         PlayerClose();
         g_missing.push_back(g_video);
         g_fileRetry = {};
         Fail(L"This video was moved or deleted. Choose another one.");
     } else if (!PlayerOpen(g_video))
-        Fail(L"This video can't be opened. Choose another one.");
+        Fail(blood_fx::IsPath(g_video)
+                 ? L"blood_fx.dll could not be loaded. Rebuild with Blood installed."
+                 : L"This video can't be opened. Choose another one.");
 }
 
 // Reopen only files that were missing. Unsupported videos must not retry forever.
@@ -802,7 +805,7 @@ static void OnOptimize(WPARAM w) {
 static void ShowMenu() {
     POINT p;
     GetCursorPos(&p);
-    std::vector<MenuItem> items{{ID_OPEN, L"\xE8B9", L"Open Nocturne"}, {ID_ADD, L"\xE710", L"Add video"}};
+    std::vector<MenuItem> items{{ID_OPEN, L"\xE8B9", L"Open Nocturne"}, {ID_ADD, L"\xE710", L"Add video"}, {ID_BLOOD_FX, L"\xE945", L"Add Blood FX"}};
     if (!g_video.empty()) items.push_back({ID_PAUSE, g_userPaused ? L"\xE768" : L"\xE769", g_userPaused ? L"Play" : L"Pause"});
     items.push_back({0, nullptr, nullptr});
     items.push_back({ID_EXIT, L"\xE7E8", L"Quit"});
@@ -907,6 +910,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case ID_OPEN: PanelShow(); break;
         case ID_ADD: PickVideos(); break;
+        case ID_BLOOD_FX: AddVideos({L"blood://aurora", L"blood://synthwave", L"blood://plasma"}); break;
         case ID_OPTIMIZE: Optimize(); break;
         case ID_PAUSE: g_userPaused = !g_userPaused; UpdatePause(); PanelRefresh(); break;
         case ID_BATTERY: g_batteryPause = !g_batteryPause; SaveSettings(); UpdatePause(); PanelRefresh(); break;

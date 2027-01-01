@@ -5,6 +5,14 @@ cd /d "%~dp0"
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist obj mkdir obj
+set "BLOOD_EXE="
+where blood >nul 2>&1 && set "BLOOD_EXE=blood"
+if not defined BLOOD_EXE if exist "%LOCALAPPDATA%\Programs\Blood\bin\blood.exe" set "BLOOD_EXE=%LOCALAPPDATA%\Programs\Blood\bin\blood.exe"
+if defined BLOOD_EXE if exist "blood\fx\package.blood" (
+  pushd blood\fx
+  "%BLOOD_EXE%" build blood_fx --emit cdylib -o "..\..\blood_fx.dll" || (popd & exit /b 1)
+  popd
+)
 set "version=1.0.0"
 if defined NOCTURNE_VERSION set "version=%NOCTURNE_VERSION%"
 >obj\version.h echo #define NOCTURNE_VERSION "%version%"

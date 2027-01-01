@@ -1,0 +1,8 @@
+Package {
+    name: "blood_fx"
+    version: "0.1.0"
+    entry: "blood_fx.main"
+    ffi: Ffi {
+        symbols: ["blood_fx_*"]
+    }
+}

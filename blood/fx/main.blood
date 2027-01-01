@@ -1,0 +1,344 @@
+namespace blood_fx
+
+pub const PRESET_AURORA: u32 = 0
+pub const PRESET_SYNTHWAVE: u32 = 1
+pub const PRESET_PLASMA: u32 = 2
+pub const PRESET_COUNT: u32 = 3
+
+pub struct FxState {
+    pub preset: u32
+    pub width: u32
+    pub height: u32
+    pub time: f32
+    pub sin_lut: Vec<f32>
+}
+
+pub fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 {
+        0
+    } else if v >= 255.0 {
+        255
+    } else {
+        v.to_u8()
+    }
+}
+
+// Fast smooth sin approximation in [-pi, pi] using 5th-order polynomial
+pub fn sin_approx(raw: f32) -> f32 {
+    let pi: f32 = 3.14159265
+    let tau: f32 = 6.28318530
+    let k: i32 = (raw / tau).to_i32()
+    let x: f32 = raw - k.to_f32() * tau
+    if x > pi {
+        x -= tau
+    } else if x < -pi {
+        x += tau
+    }
+    // Fold to [-pi/2, pi/2]
+    let half_pi: f32 = 1.57079633
+    if x > half_pi {
+        x = pi - x
+    } else if x < -half_pi {
+        x = -pi - x
+    }
+    let x2: f32 = x * x
+    x * (1.0 - x2 * (0.16666667 - x2 * 0.00833333))
+}
+
+pub fn build_sin_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    let tau: f32 = 6.28318530
+    for i in 0..256 {
+        let angle: f32 = (i.to_f32() / 256.0) * tau
+        lut.push(sin_approx(angle))
+    }
+    lut
+}
+
+pub fn fast_sin(lut: Vec<f32>, phase: f32) -> f32 {
+    // phase in [0..1) maps to [0..256)
+    let scaled: i32 = (phase * 256.0).to_i32()
+    let idx: u64 = (scaled & 255).to_u64()
+    lut[idx]
+}
+
+pub fn fx_new(preset: u32, width: u32, height: u32) -> FxState {
+    let w: u32 = if width < 16 { 16 } else if width > 1920 { 1920 } else { width }
+    let h: u32 = if height < 16 { 16 } else if height > 1080 { 1080 } else { height }
+    let p: u32 = preset % PRESET_COUNT
+    FxState {
+        preset: p
+        width: w
+        height: h
+        time: 0.0
+        sin_lut: build_sin_lut()
+    }
+}
+
+pub fn render_aurora(st: FxState, mut bgra: [u8]) {
+    let w: u32 = st.width
+    let h: u32 = st.height
+    let inv_w: f32 = 1.0 / w.to_f32()
+    let inv_h: f32 = 1.0 / h.to_f32()
+    let t: f32 = st.time
+
+    // Precompute per-column aurora ribbons
+    let col_y1: Vec<f32> = Vec.with_capacity(w.to_u64())
+    let col_y2: Vec<f32> = Vec.with_capacity(w.to_u64())
+    let col_glow: Vec<f32> = Vec.with_capacity(w.to_u64())
+    for x in 0..w {
+        let u: f32 = x.to_f32() * inv_w
+        let w1: f32 = fast_sin(st.sin_lut, u * 1.4 + t * 0.09) * 0.11 + fast_sin(st.sin_lut, u * 3.1 - t * 0.05) * 0.045
+        let w2: f32 = fast_sin(st.sin_lut, u * 2.1 - t * 0.07 + 0.35) * 0.13 + fast_sin(st.sin_lut, u * 0.9 + t * 0.04) * 0.06
+        col_y1.push(0.36 + w1)
+        col_y2.push(0.48 + w2)
+        col_glow.push(0.65 + 0.35 * fast_sin(st.sin_lut, u * 2.6 + t * 0.14))
+    }
+
+    let off: u64 = 0
+    for y in 0..h {
+        let v: f32 = y.to_f32() * inv_h
+        // Deep midnight twilight gradient
+        let base_r: f32 = 8.0 + v * 26.0
+        let base_g: f32 = 11.0 + v * 20.0
+        let base_b: f32 = 26.0 + v * 48.0
+
+        for x in 0..w {
+            let d1: f32 = v - col_y1[x.to_u64()]
+            let d2: f32 = v - col_y2[x.to_u64()]
+            let ad1: f32 = if d1 < 0.0 { -d1 } else { d1 }
+            let ad2: f32 = if d2 < 0.0 { -d2 } else { d2 }
+
+            let band1: f32 = if ad1 < 0.24 {
+                let f: f32 = 1.0 - ad1 / 0.24
+                f * f
+            } else {
+                0.0
+            }
+            let band2: f32 = if ad2 < 0.28 {
+                let f: f32 = 1.0 - ad2 / 0.28
+                f * f
+            } else {
+                0.0
+            }
+
+            let gmul: f32 = col_glow[x.to_u64()]
+            let r: f32 = base_r + band1 * 28.0 * gmul + band2 * 135.0 * gmul
+            let g: f32 = base_g + band1 * 205.0 * gmul + band2 * 64.0 * gmul
+            let b: f32 = base_b + band1 * 175.0 * gmul + band2 * 220.0 * gmul
+
+            // Subtle twinkling stars in upper sky
+            let hhash: u32 = ((x * 131 + y * 977) ^ (x * 29 + y * 53)) & 1023
+            if hhash == 7 && v < 0.58 {
+                let tw: f32 = 120.0 + 110.0 * fast_sin(st.sin_lut, t * 0.4 + (x & 63).to_f32() * 0.015)
+                r += tw
+                g += tw
+                b += tw + 18.0
+            }
+
+            bgra[off] = clamp_u8(b)
+            bgra[off + 1] = clamp_u8(g)
+            bgra[off + 2] = clamp_u8(r)
+            bgra[off + 3] = 255
+            off += 4
+        }
+    }
+}
+
+pub fn render_synthwave(st: FxState, mut bgra: [u8]) {
+    let w: u32 = st.width
+    let h: u32 = st.height
+    let inv_w: f32 = 1.0 / w.to_f32()
+    let inv_h: f32 = 1.0 / h.to_f32()
+    let horizon: f32 = 0.54
+    let t: f32 = st.time
+
+    let off: u64 = 0
+    for y in 0..h {
+        let v: f32 = y.to_f32() * inv_h
+        if v < horizon {
+            let sky_t: f32 = v / horizon
+            let sky_r: f32 = 14.0 + sky_t * 105.0
+            let sky_g: f32 = 10.0 + sky_t * 32.0
+            let sky_b: f32 = 42.0 + sky_t * 78.0
+
+            for x in 0..w {
+                let u: f32 = x.to_f32() * inv_w
+                let r: f32 = sky_r
+                let g: f32 = sky_g
+                let b: f32 = sky_b
+
+                // Retro sun disk
+                let dx: f32 = (u - 0.5) * 1.777
+                let dy: f32 = v - 0.36
+                let dist2: f32 = dx * dx + dy * dy
+                if dist2 < 0.036 {
+                    let stripe: f32 = fast_sin(st.sin_lut, v * 14.0 - t * 0.2)
+                    if v < 0.38 || stripe > -0.25 {
+                        let sun_t: f32 = (v - 0.17) / 0.38
+                        r = 255.0
+                        g = 218.0 - sun_t * 145.0
+                        b = 82.0 + sun_t * 68.0
+                    }
+                } else if dist2 < 0.095 {
+                    let halo: f32 = 1.0 - (dist2 - 0.036) / 0.059
+                    r += halo * 70.0
+                    g += halo * 22.0
+                    b += halo * 45.0
+                }
+
+                bgra[off] = clamp_u8(b)
+                bgra[off + 1] = clamp_u8(g)
+                bgra[off + 2] = clamp_u8(r)
+                bgra[off + 3] = 255
+                off += 4
+            }
+        } else {
+            // Perspective neon grid floor
+            let dv: f32 = v - horizon + 0.015
+            let depth: f32 = 0.24 / dv
+            let z_scroll: f32 = depth + t * 2.2
+            let z_frac: f32 = z_scroll - z_scroll.to_i32().to_f32()
+            let hz_line: bool = z_frac < 0.075 || z_frac > 0.925
+            let fade: f32 = 1.0 - (dv / (1.0 - horizon + 0.02)) * 0.35
+
+            for x in 0..w {
+                let u: f32 = (x.to_f32() * inv_w) - 0.5
+                let gx: f32 = u * depth * 5.2 + 50.0
+                let x_frac: f32 = gx - gx.to_i32().to_f32()
+                let vt_line: bool = x_frac < 0.06 || x_frac > 0.94
+
+                let r: f32 = 10.0 + (1.0 - fade) * 16.0
+                let g: f32 = 8.0
+                let b: f32 = 24.0 + (1.0 - fade) * 28.0
+
+                if hz_line || vt_line {
+                    r = 220.0 * fade
+                    g = 52.0 * fade
+                    b = 248.0 * fade
+                }
+
+                bgra[off] = clamp_u8(b)
+                bgra[off + 1] = clamp_u8(g)
+                bgra[off + 2] = clamp_u8(r)
+                bgra[off + 3] = 255
+                off += 4
+            }
+        }
+    }
+}
+
+pub fn render_plasma(st: FxState, mut bgra: [u8]) {
+    let w: u32 = st.width
+    let h: u32 = st.height
+    let inv_w: f32 = 1.0 / w.to_f32()
+    let inv_h: f32 = 1.0 / h.to_f32()
+    let t: f32 = st.time
+
+    let col_a: Vec<f32> = Vec.with_capacity(w.to_u64())
+    for x in 0..w {
+        let u: f32 = x.to_f32() * inv_w
+        col_a.push(fast_sin(st.sin_lut, u * 1.5 + t * 0.11))
+    }
+
+    let off: u64 = 0
+    for y in 0..h {
+        let v: f32 = y.to_f32() * inv_h
+        let row_b: f32 = fast_sin(st.sin_lut, v * 1.7 - t * 0.09)
+        for x in 0..w {
+            let u: f32 = x.to_f32() * inv_w
+            let diag: f32 = fast_sin(st.sin_lut, (u + v) * 1.2 + t * 0.07)
+            let wave: f32 = (col_a[x.to_u64()] + row_b + diag) * 0.3333
+            let p: f32 = wave * 0.5 + 0.5
+
+            let r: f32 = 22.0 + p * 170.0
+            let g: f32 = 18.0 + (1.0 - p) * 130.0 + fast_sin(st.sin_lut, p + 0.25) * 45.0
+            let b: f32 = 68.0 + (1.0 - p) * 165.0
+
+            bgra[off] = clamp_u8(b)
+            bgra[off + 1] = clamp_u8(g)
+            bgra[off + 2] = clamp_u8(r)
+            bgra[off + 3] = 255
+            off += 4
+        }
+    }
+}
+
+pub fn fx_render(mut st: FxState, dt: f32, mut bgra: [u8]) -> i32 {
+    let needed: u64 = st.width.to_u64() * st.height.to_u64() * 4
+    if bgra.len() < needed {
+        return -1
+    }
+    let step: f32 = if dt < 0.0 { 0.0 } else if dt > 0.1 { 0.1 } else { dt }
+    st.time += step
+
+    if st.preset == PRESET_AURORA {
+        render_aurora(st, mut bgra)
+    } else if st.preset == PRESET_SYNTHWAVE {
+        render_synthwave(st, mut bgra)
+    } else {
+        render_plasma(st, mut bgra)
+    }
+    needed.to_i32()
+}
+
+// ============================================================================
+// C ABI Exports (blood_fx.dll)
+// ============================================================================
+
+@export("blood_fx_preset_count")
+pub fn blood_fx_preset_count() -> u32 {
+    PRESET_COUNT
+}
+
+@export("blood_fx_create")
+pub fn blood_fx_create(preset_id: u32, width: u32, height: u32) -> u64 {
+    let st = fx_new(preset_id, width, height)
+    match std.hot.try_box_new(move st) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+@export("blood_fx_render")
+pub fn blood_fx_render(handle: u64, dt: f32, mut bgra: [u8]) -> i32 {
+    let .Some(st) = std.hot.try_box_take<FxState>(handle) else {
+        return -1
+    }
+    let n: i32 = fx_render(mut st, dt, mut bgra)
+    let _ = std.hot.try_box_put<FxState>(handle, move st)
+    n
+}
+
+@export("blood_fx_destroy")
+pub fn blood_fx_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<FxState>(handle) { 1 } else { 0 }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blood_fx presets=${PRESET_COUNT}\n")?
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "all presets render opaque bgra pixels" {
+    for p in 0..PRESET_COUNT {
+        let st = fx_new(p, 32, 18)
+        let buf: Vec<u8> = Vec.filled(32 * 18 * 4, 0)
+        let n: i32 = fx_render(mut st, 0.016, mut buf)
+        assert n == 32 * 18 * 4
+        assert buf[3] == 255
+        assert buf[32 * 18 * 4 - 1] == 255
+    }
+}
+
+test "time advances across frames" {
+    let st = fx_new(PRESET_AURORA, 32, 18)
+    let buf1: Vec<u8> = Vec.filled(32 * 18 * 4, 0)
+    let buf2: Vec<u8> = Vec.filled(32 * 18 * 4, 0)
+    let _ = fx_render(mut st, 0.0, mut buf1)
+    let _ = fx_render(mut st, 0.1, mut buf2)
+    assert st.time > 0.05
+}
